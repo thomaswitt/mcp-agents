@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   If you pass `"model": "gpt-6.2-astra"` to `codex` or `codex-start`, switch
   to `"model": "gpt-6.3-astra"` or omit `model` to use the server default.
   `gpt-5.6-terra` remains available.
+- Update the MCP client and server to 2.5.0, the Node adapter to 2.1.2,
+  `smol-toml` to 1.9.1 and the development copy of Chrome DevTools MCP
+  to 1.16.0.
 
 ### Removed
 
