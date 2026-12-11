@@ -1,6 +1,6 @@
 {
   "name": "mcp-agents",
-  "version": "0.38.0",
+  "version": "0.39.0",
   "description": "MCP server that wraps AI CLI tools and proxies Chrome DevTools MCP to remote browser leases",
   "type": "module",
   "scripts": {
@@ -11,7 +11,6 @@
   },
   "files": [
     "server.js",
-    "codex-legacy.js",
     "scripts/bench-mcp-startup.mjs",
     "package.json"
   ],

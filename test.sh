@@ -7,7 +7,6 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 TEST_REPO_ROOT=$(pwd)
-TEST_CODEX_HOME_ROOT="$TEST_REPO_ROOT/tmp/codex-homes"
 SERVER="node server.js"
 # Resolve once to an ABSOLUTE path: tests that restrict PATH to simulate a
 # published install must not lose the harness's own timeout binary.
@@ -48,7 +47,6 @@ on_test_exit() {
   local status=$?
   trap - EXIT
   cleanup_registered_test_children
-  rmdir "$TEST_CODEX_HOME_ROOT" "$TEST_REPO_ROOT/tmp" 2>/dev/null || true
   rm -f "$TEST_CHILD_REGISTRY"
   exit "$status"
 }
@@ -187,7 +185,7 @@ test_modern_stdio_provider() {
   cat >"$tmpdir/bin/codex" <<'EOF'
 #!/usr/bin/env bash
 if [ "${1:-}" = "--version" ]; then
-  printf '%s\n' 'codex-cli 0.149.1'
+  printf '%s\n' 'codex-cli 0.177.1'
   exit 0
 fi
 exit 1
@@ -939,7 +937,8 @@ test_http_token_parent_safety() {
 # ========== CLI flag tests ==========
 
 test_cli_flag "--help prints usage"         "--help"    "Usage:"
-test_cli_flag "--help shows GPT-6.2 Astra default" "--help" "gpt-6.2-astra"
+test_cli_flag "--help shows GPT-6.3 Astra default" "--help" "gpt-6.3-astra"
+test_cli_flag "--help shows the minimum Codex CLI version" "--help" "Codex CLI >= 0.177.1"
 test_cli_flag "--help shows xhigh default"  "--help"    "xhigh"
 test_cli_flag "--help shows workspace-write default" "--help" "workspace-write"
 test_cli_flag "--help shows never default"  "--help"    "never"
@@ -977,7 +976,7 @@ test_cli_error "--codex-mcp-servers rejects empty entries"   "--codex-mcp-server
 test_cli_error "--codex-mcp-servers rejects the reserved codex_apps name" "--codex-mcp-servers a,codex_apps" "reserves"
 test_cli_error "--codex-mcp-servers rejects duplicates"      "--codex-mcp-servers a,b,a"   "more than once"
 test_cli_error "--codex-mcp-servers rejects invalid inline"  "--codex-mcp-servers=a/b"     "comma-separated server names"
-for non_codex_provider in claude gemini browser codex-legacy; do
+for non_codex_provider in claude gemini browser; do
   test_cli_error \
     "--codex-mcp-servers rejects $non_codex_provider" \
     "--provider $non_codex_provider --codex-mcp-servers mobbin" \
@@ -1001,7 +1000,7 @@ test_cli_error "--codex-plugins rejects empty entries"  "--codex-plugins a@b,,c@
 test_cli_error "--codex-plugins rejects double at"      "--codex-plugins a@b@c"      "plugin@marketplace"
 test_cli_error "--codex-plugins rejects duplicates"     "--codex-plugins a@b,c@d,a@b" "more than once"
 test_cli_error "--codex-plugins rejects invalid inline" "--codex-plugins=a/b@c"      "plugin@marketplace"
-for non_codex_provider in claude gemini browser codex-legacy; do
+for non_codex_provider in claude gemini browser; do
   test_cli_error \
     "--codex-plugins rejects $non_codex_provider" \
     "--provider $non_codex_provider --codex-plugins mobbin@mobbin" \
@@ -1059,10 +1058,10 @@ for non_codex_provider in claude gemini browser; do
 done
 test_cli_error "App Server rejects legacy on-failure approvals" \
   "--provider codex --approval_policy on-failure" \
-  "only supported by --provider codex-legacy"
+  "must be untrusted, on-request, never"
 test_cli_error "App Server rejects on-failure before provider selection" \
   "--approval_policy on-failure --provider codex" \
-  "only supported by --provider codex-legacy"
+  "must be untrusted, on-request, never"
 test_cli_error "--browser_lease_command without value"       "--provider browser --browser_lease_command" "requires a value"
 test_cli_error "--browser_command without value"             "--provider browser --browser_command" "requires a value"
 test_cli_error "--browser_idle_timeout rejects negative"      "--provider browser --browser_idle_timeout -1" "non-negative number"
@@ -1074,8 +1073,8 @@ test_cli_error "browser flags reject the Codex provider"      "--provider codex 
 test_cli_error "browser provider requires an injected lease helper" "--provider browser" "browser_lease_command"
 test_cli_error "HTTP rejects the browser byte proxy" \
   "--transport http --provider browser" "HTTP transport is not supported by --provider browser"
-test_cli_error "HTTP rejects the frozen Codex native proxy" \
-  "--transport http --provider codex-legacy" "HTTP transport is not supported by --provider codex-legacy"
+test_cli_error "The retired Codex provider cannot start" \
+  "--provider codex-legacy" "Unknown provider: codex-legacy"
 test_http_auth_headers_missing_token \
   "HTTP auth helper fails closed when its token file is absent"
 test_http_token_parent_safety \
@@ -1285,6 +1284,8 @@ EOF
     ([.[] | select(.id == 2)][0].result |
       (.isError != true) and
       (.structuredContent.threadId | type == "string" and length > 0) and
+      (.structuredContent.modelSettings.model ==
+        {requested:"gpt-6.3-astra",reported:"gpt-6.3-astra",status:"confirmed"}) and
       (.structuredContent.modelSettings.reasoningEffort ==
         {requested:"max",reported:"max",status:"confirmed"}) and
       (.structuredContent.content | type == "string" and contains("OK"))) and
@@ -2857,7 +2858,7 @@ write_codex_app_server_stub() {
 const fs = require("node:fs");
 
 if (process.argv[2] === "--version") {
-  process.stdout.write(`${process.env.MCP_STUB_CODEX_VERSION || "codex-cli 0.149.1"}\n`);
+  process.stdout.write(`${process.env.MCP_STUB_CODEX_VERSION || "codex-cli 0.177.1"}\n`);
   process.exit(0);
 }
 
@@ -2865,16 +2866,6 @@ const captureDir = process.env.MCP_STUB_APP_CAPTURE_DIR;
 const mode = process.env.MCP_STUB_APP_MODE || "normal";
 const workspace = process.env.MCP_STUB_APP_WORKSPACE;
 const spawnFile = `${captureDir}/app-spawns.jsonl`;
-// Like real Codex before 0.151.0, which gates excludeTurns on experimentalApi.
-const stubMinor = Number(/0\.(\d+)\./u.exec(process.env.MCP_STUB_CODEX_VERSION || "")?.[1] ?? 149);
-const excludeTurnsRejected = (message) => {
-  if (stubMinor >= 151 || !Object.hasOwn(message.params ?? {}, "excludeTurns")) return false;
-  send({ id: message.id, error: {
-    code: -32600,
-    message: `${message.method}.excludeTurns requires experimentalApi capability`,
-  } });
-  return true;
-};
 const captureFile = `${captureDir}/app-stdin.jsonl`;
 fs.appendFileSync(process.env.MCP_AGENTS_TEST_CHILD_REGISTRY, `${process.pid}\n`);
 const previousSpawns = fs.existsSync(spawnFile)
@@ -2950,7 +2941,7 @@ const timeline = (dir, method, threadId, turnId) => {
 const now = () => Math.floor(Date.now() / 1000);
 const thread = (id = "thread-1", turns = []) => ({
   id,
-  cliVersion: "0.149.1",
+  cliVersion: "0.177.1",
   historyMode: id === "thread-legacy" ? "legacy" : "paginated",
   createdAt: now(),
   updatedAt: now(),
@@ -2995,7 +2986,7 @@ const send = (value, callback) => {
 const respond = (id, result) => send({ id, result });
 const notify = (method, params) => send({ method, params });
 const completeInitialize = (id) => respond(id, {
-  userAgent: "codex-app-stub/0.149.1",
+  userAgent: "codex-app-stub/0.177.1",
   codexHome: process.env.CODEX_HOME,
   platformFamily: "unix",
   platformOs: process.platform,
@@ -3015,7 +3006,7 @@ function completeActive(text = "APP_SERVER_OK", status = "completed") {
       threadId: current.threadId,
       // A reroute of a turn the bridge never started, e.g. a goal continuation.
       turnId: mode === "model-rerouted-foreign" ? "turn-goal-1" : current.turnId,
-      fromModel: "gpt-6.2-astra",
+      fromModel: "gpt-6.3-astra",
       toModel: "gpt-5.6-terra",
       reason: "highRiskCyberActivity",
     });
@@ -3445,7 +3436,7 @@ function onMessage(message) {
           thread: value,
           model: mode === "model-mismatch"
             ? "gpt-5.6-terra"
-            : message.params.model || "gpt-6.2-astra",
+            : message.params.model || "gpt-6.3-astra",
           modelProvider: "openai",
           // Real Codex answers with the session's resolved effort.
           ...(mode === "effort-unreported" ? {} : {
@@ -3466,7 +3457,6 @@ function onMessage(message) {
       break;
     }
     case "thread/resume":
-      if (excludeTurnsRejected(message)) break;
       if (archivedThreads.has(message.params.threadId)) {
         send({ id: message.id, error: {
           code: -32600,
@@ -3505,7 +3495,8 @@ function onMessage(message) {
       }
       resumedThreads.add(message.params.threadId);
       respond(message.id, {
-        thread: mode === "resume-history-oversized" && !message.params.excludeTurns
+        thread: mode === "resume-oversized" ||
+          (mode === "resume-history-oversized" && !message.params.excludeTurns)
           ? { ...thread(message.params.threadId), turns: [{ id: "turn-old", items: [{
             type: "agentMessage", id: "item-old", text: "x".repeat(11 * 1024 * 1024),
           }] }] }
@@ -3593,7 +3584,7 @@ function onMessage(message) {
         lateResume = null;
         setTimeout(() => respond(answer.id, {
           thread: thread(answer.threadId),
-          model: "gpt-6.2-astra",
+          model: "gpt-6.3-astra",
           modelProvider: "openai",
           cwd: workspace,
           approvalPolicy: "never",
@@ -3693,18 +3684,9 @@ function onMessage(message) {
         });
         break;
       }
-      respond(message.id, { thread: thread(message.params.threadId, message.params.includeTurns ? [turn("turn-read", "completed", [
-        { type: "agentMessage", id: "agent-read", text: "READ_OK" },
-        { type: "reasoning", id: "reasoning-read", summary: ["SECRET_REASONING"] },
-      ])] : []) });
+      respond(message.id, { thread: thread(message.params.threadId) });
       break;
     case "thread/turns/list":
-      if (stubMinor < 151) {
-        send({ id: message.id, error: {
-          code: -32600, message: "thread/turns/list requires experimentalApi capability",
-        } });
-        break;
-      }
       respond(message.id, {
         // A legacy rollout is replayed on every listing, loaded or not.
         data: resumedThreads.has(message.params.threadId) ||
@@ -3719,10 +3701,9 @@ function onMessage(message) {
       });
       break;
     case "thread/fork":
-      if (excludeTurnsRejected(message)) break;
       respond(message.id, {
         thread: { ...thread("thread-forked"), forkedFromId: message.params.threadId },
-        model: "gpt-6.2-astra",
+        model: "gpt-6.3-astra",
         modelProvider: "openai",
         cwd: workspace,
         approvalPolicy: "never",
@@ -3811,7 +3792,7 @@ const stubMode = {
   "cancel-during-thread-start": "thread-start-withheld",
   "resume-canceled": "resume-withheld",
   "reply-history-oversized": "resume-history-oversized",
-  "reply-history-oversized-old": "resume-history-oversized",
+  "reply-oversized": "resume-oversized",
   "thread-start-late-cancel": "thread-start-delayed",
   "thread-start-late-in-grace": "thread-start-delayed",
   "thread-start-late-cancel-subagents": "thread-start-delayed",
@@ -3852,15 +3833,13 @@ const child = spawn("node", ["server.js", "--provider", "codex", ...rawServerArg
           MCP_AGENTS_CODEX_PROGRESS: scenario === "progress-minimal" ? "minimal" : "",
         }
       : {}),
-    MCP_STUB_CODEX_VERSION: [
-      "goal-default-newer",
-      "retention-newer",
-      "retention-journal",
-    ].includes(scenario)
-      ? "codex-cli 0.150.0"
-      : ["reply", "reply-history-oversized", "threads", "threads-archived"].includes(scenario)
-        ? "codex-cli 0.151.0"
-        : "codex-cli 0.149.1",
+    MCP_STUB_CODEX_VERSION: {
+      "version-old": "codex-cli 0.177.0",
+      "version-prerelease": "codex-cli 0.177.1-alpha.1",
+      "version-unknown": "codex-cli unknown",
+      "goal-default-newer": "codex-cli 0.178.0",
+      "retention-newer": "codex-cli 1.0.0",
+    }[scenario] ?? "codex-cli 0.177.1",
     ...(["init-timeout-first", "init-reject-first"].includes(scenario)
       ? { MCP_AGENTS_CODEX_APP_INIT_TIMEOUT_MS: "750" }
       : {}),
@@ -4073,7 +4052,7 @@ const initialArgs = (prompt = "hello") => ({
   prompt,
   cwd: `${stubDir}/workspace`,
   sandbox: "read-only",
-  model: "gpt-6.2-astra",
+  model: "gpt-6.3-astra",
   model_reasoning_effort: "high",
 });
 const unsubscribesNow = (threadId) => {
@@ -4096,8 +4075,12 @@ try {
     data.resources = await request("resources/list");
     data.templates = await request("resources/templates/list");
     data.prompts = await request("prompts/list");
+  } else if (scenario.startsWith("version-")) {
+    await mcpInitialize();
+    data.tools = await request("tools/list");
+    data.call = await call("codex", initialArgs());
   } else if (["reply", "restart-reply", "reply-history-oversized",
-    "reply-history-oversized-old"].includes(scenario)) {
+    "reply-oversized"].includes(scenario)) {
     await mcpInitialize();
     data.reply = await call("codex-reply", {
       threadId: scenario === "restart-reply" ? "thread-1" : "thread-resume",
@@ -5493,7 +5476,7 @@ try {
     data.archivedRead = await call("codex-thread-read", { threadId: "thread-listed", includeTurns: true });
     data.legacyRead = await call("codex-thread-read", { threadId: "thread-legacy", includeTurns: true });
     data.unarchive = await call("codex-thread-unarchive", { threadId: "thread-listed" });
-  } else if (scenario === "threads" || scenario === "threads-legacy") {
+  } else if (scenario === "threads") {
     await mcpInitialize();
     data.list = await call("codex-thread-list", { cwd: `${stubDir}/workspace`, limit: 10, archived: false });
     data.read = await call("codex-thread-read", { threadId: "thread-listed", includeTurns: true, limit: 5 });
@@ -5582,6 +5565,7 @@ try {
   } else if (scenario === "invalid") {
     await mcpInitialize();
     data.invalid = await call("codex", { prompt: "missing controls" });
+    data.oldModel = await call("codex-start", { ...initialArgs(), model: "gpt-6.2-astra" });
     data.badGoal = await call("codex-goal-set", { threadId: "thread-goal" });
     data.badResolve = await call("codex-interaction-resolve", { interactionId: "i", decision: "accept", answers: [] });
   } else if (scenario === "auth") {
@@ -5728,7 +5712,7 @@ const child = spawn(process.execPath, [
       : scenario === "uncertain-eviction" ? "die-first"
       : scenario === "foreground-question" ? "question" : "normal",
     MCP_STUB_APP_WORKSPACE: `${testDir}/project-a`,
-    MCP_STUB_CODEX_VERSION: "codex-cli 0.149.1",
+    MCP_STUB_CODEX_VERSION: "codex-cli 0.177.1",
   },
 });
 appendFileSync(process.env.MCP_AGENTS_TEST_CHILD_REGISTRY, `${child.pid}\n`);
@@ -5846,7 +5830,7 @@ const initialArgs = (cwd, prompt = "hello") => ({
   prompt,
   cwd,
   sandbox: "read-only",
-  model: "gpt-6.2-astra",
+  model: "gpt-6.3-astra",
   model_reasoning_effort: "high",
 });
 const assertToolText = (result, expected) => {
@@ -5945,7 +5929,7 @@ try {
       );
     }
     const { version } = JSON.parse(readFileSync(`${serverDir}/package.json`, "utf8"));
-    if (!stderr.includes(`, mcp_agents=${version}, codex=0.149.1, app-server lazy, `)) {
+    if (!stderr.includes(`, mcp_agents=${version}, codex=0.177.1, app-server lazy, `)) {
       throw new Error("adapter readiness did not log the mcp-agents and codex versions");
     }
   } else if (scenario === "eviction") {
@@ -6367,7 +6351,7 @@ const transport = new StdioClientTransport({
     MCP_STUB_APP_CAPTURE_DIR: stubDir,
     MCP_STUB_APP_MODE: "question",
     MCP_STUB_APP_WORKSPACE: `${stubDir}/workspace`,
-    MCP_STUB_CODEX_VERSION: "codex-cli 0.149.1",
+    MCP_STUB_CODEX_VERSION: "codex-cli 0.177.1",
     MCP_STUB_REQUIRE_SESSION: "0",
     MCP_STUB_APPROVAL_POLICY: supportsElicitation ? "on-request" : "never",
   },
@@ -6380,7 +6364,7 @@ const callArguments = {
   prompt: "PRIVATE_MODERN_PROMPT",
   cwd: `${stubDir}/workspace`,
   sandbox: "read-only",
-  model: "gpt-6.2-astra",
+  model: "gpt-6.3-astra",
   model_reasoning_effort: "high",
 };
 let result;
@@ -6507,7 +6491,7 @@ test_codex_app_bridge_restart() {
       .[1].appSpawns[1].storage.goals.target) and
     ([.[1].appRequests[] | select(.method == "thread/start")] | length == 1) and
     ([.[1].appRequests[] | select(.method == "thread/resume" and
-      .params.threadId == "thread-1" and (.params | has("excludeTurns") | not))] | length == 1)
+      .params.threadId == "thread-1" and .params.excludeTurns == true)] | length == 1)
   ' >/dev/null 2>&1 || ok=0
 
   if [ "$ok" -eq 1 ]; then
@@ -8250,6 +8234,17 @@ test_codex_app_case "Codex discovery stays available when App Server cannot star
    (.data.templates.result.resourceTemplates == []) and
    (.data.prompts.result.prompts == [])'
 
+for scenario in version-old version-prerelease version-unknown; do
+  test_codex_app_case "Codex $scenario allows discovery and rejects work before spawn" \
+    "$scenario" \
+    '(.data.tools.result.tools | map(.name) | index("codex") != null) and
+     (.data.call.result.isError == true) and
+     (.data.call.result.structuredContent.code == "codex_app_server_incompatible") and
+     (.data.call.result.structuredContent.message |
+       contains("requires Codex >= 0.177.1") or contains("could not determine")) and
+     (.appSpawns == [])'
+done
+
 test_codex_app_case "An unavailable App Server returns a typed result instead of hanging" \
   "unavailable-call" \
   '(.data.call.result.isError == true) and
@@ -8332,7 +8327,8 @@ test_codex_app_case "Codex tools expose closed curated App Server contracts" \
       contains("private state database"))) and
    (($t.codex.inputSchema.properties | keys | sort) ==
       ["allow_subagents","cwd","goal","model","model_reasoning_effort","prompt","sandbox"]) and
-   ($t.codex.inputSchema.properties.model.enum == ["gpt-6.2-astra","gpt-5.6-terra"]) and
+   ($t.codex.inputSchema.properties.model.enum == ["gpt-6.3-astra","gpt-5.6-terra"]) and
+   ($t["codex-start"].inputSchema.properties.model == $t.codex.inputSchema.properties.model) and
    (($t["codex-reply"].inputSchema.properties | keys | sort) ==
       ["goal","prompt","threadId"]) and
    (($t["codex-goal-set"].inputSchema.properties.status.enum | sort) ==
@@ -8348,9 +8344,9 @@ test_codex_app_case "Codex initial calls map to thread/start and turn/start" \
    (.data.call.result.content[0].text == "APP_SERVER_OK") and
    (.data.call.result.structuredContent == {threadId:"thread-1",content:"APP_SERVER_OK",
       modelSettings:{reportedBy:"thread_start",
-        model:{requested:"gpt-6.2-astra",reported:"gpt-6.2-astra",status:"confirmed"},
+        model:{requested:"gpt-6.3-astra",reported:"gpt-6.3-astra",status:"confirmed"},
         reasoningEffort:{requested:"high",reported:"high",status:"confirmed"}}}) and
-   (.stderr | contains("[mcp-agents] Codex turn started (tool=codex, thread=thread-1, reported_by=thread_start, requested_model=gpt-6.2-astra, reported_model=gpt-6.2-astra, model_status=confirmed, requested_effort=high, reported_effort=high, effort_status=confirmed)")) and
+   (.stderr | contains("[mcp-agents] Codex turn started (tool=codex, thread=thread-1, reported_by=thread_start, requested_model=gpt-6.3-astra, reported_model=gpt-6.3-astra, model_status=confirmed, requested_effort=high, reported_effort=high, effort_status=confirmed)")) and
    (.stderr | contains("WARNING: Codex turn started") | not) and
    ([.frames[] | select(.method == "codex/event")] | length == 0) and
    ([.frames[] | select(
@@ -8365,7 +8361,7 @@ test_codex_app_case "Codex initial calls map to thread/start and turn/start" \
    ([.appRequests[] | select(.method == "initialized" and (has("id") | not))] |
      length == 1) and
    ([.appRequests[] | select(.method == "thread/start")][0].params |
-     (.cwd | endswith("/workspace")) and (.model == "gpt-6.2-astra") and
+     (.cwd | endswith("/workspace")) and (.model == "gpt-6.3-astra") and
      (.sandbox == "read-only")) and
    ([.appRequests[] | select(.method == "turn/start")][0].params |
      (.threadId == "thread-1") and (.effort == "high") and
@@ -8376,7 +8372,7 @@ test_codex_app_case "An unreported reasoning effort is never called confirmed" \
   '(.data.call.result.isError != true) and
    (.data.call.result.structuredContent.modelSettings ==
       {reportedBy:"thread_start",
-       model:{requested:"gpt-6.2-astra",reported:"gpt-6.2-astra",status:"confirmed"},
+       model:{requested:"gpt-6.3-astra",reported:"gpt-6.3-astra",status:"confirmed"},
        reasoningEffort:{requested:"high",reported:null,status:"unreported"}}) and
    (.stderr | contains("reported_effort=none, effort_status=unreported)")) and
    (.stderr | contains("WARNING: Codex turn started") | not)'
@@ -8396,16 +8392,16 @@ test_codex_app_case "A mid-turn model reroute withdraws the confirmation" \
   '(.data.call.result.content[0].text == "APP_SERVER_OK") and
    (.data.call.result.structuredContent.modelSettings ==
       {reportedBy:"model_rerouted",
-       model:{requested:"gpt-6.2-astra",reported:"gpt-5.6-terra",status:"rerouted"},
+       model:{requested:"gpt-6.3-astra",reported:"gpt-5.6-terra",status:"rerouted"},
        reasoningEffort:{requested:"high",reported:null,status:"rerouted"}}) and
-   (.stderr | contains("[mcp-agents] WARNING: Codex rerouted the model (thread=thread-1, from=gpt-6.2-astra, to=gpt-5.6-terra, reason=highRiskCyberActivity)")) and
+   (.stderr | contains("[mcp-agents] WARNING: Codex rerouted the model (thread=thread-1, from=gpt-6.3-astra, to=gpt-5.6-terra, reason=highRiskCyberActivity)")) and
    ([.frames[] | select((.method // "") == "model/rerouted")] | length == 0)'
 
 test_codex_app_case "A reroute of another turn on the thread leaves the confirmation alone" \
   "model-rerouted-foreign" \
   '(.data.call.result.structuredContent.modelSettings ==
       {reportedBy:"thread_start",
-       model:{requested:"gpt-6.2-astra",reported:"gpt-6.2-astra",status:"confirmed"},
+       model:{requested:"gpt-6.3-astra",reported:"gpt-6.3-astra",status:"confirmed"},
        reasoningEffort:{requested:"high",reported:"high",status:"confirmed"}}) and
    (.stderr | contains("Codex rerouted the model") | not)'
 
@@ -8414,17 +8410,17 @@ test_codex_app_case "A different reported model is a warned mismatch" \
   '(.data.call.result.isError != true) and
    (.data.call.result.structuredContent.modelSettings ==
       {reportedBy:"thread_start",
-       model:{requested:"gpt-6.2-astra",reported:"gpt-5.6-terra",status:"mismatch"},
+       model:{requested:"gpt-6.3-astra",reported:"gpt-5.6-terra",status:"mismatch"},
        reasoningEffort:{requested:"high",reported:"high",status:"confirmed"}}) and
-   (.stderr | contains("[mcp-agents] WARNING: Codex turn started (tool=codex, thread=thread-1, reported_by=thread_start, requested_model=gpt-6.2-astra, reported_model=gpt-5.6-terra, model_status=mismatch,"))'
+   (.stderr | contains("[mcp-agents] WARNING: Codex turn started (tool=codex, thread=thread-1, reported_by=thread_start, requested_model=gpt-6.3-astra, reported_model=gpt-5.6-terra, model_status=mismatch,"))'
 
 test_codex_app_case "Server defaults count as the request when the caller names none" \
   "effort-default" \
   '([.appRequests[] | select(.method == "thread/start")][0].params |
-     (.model == "gpt-6.2-astra") and (.config.model_reasoning_effort == "max")) and
+     (.model == "gpt-6.3-astra") and (.config.model_reasoning_effort == "max")) and
    (.data.call.result.structuredContent.modelSettings ==
       {reportedBy:"thread_start",
-       model:{requested:"gpt-6.2-astra",reported:"gpt-6.2-astra",status:"confirmed"},
+       model:{requested:"gpt-6.3-astra",reported:"gpt-6.3-astra",status:"confirmed"},
        reasoningEffort:{requested:"max",reported:"max",status:"confirmed"}})' \
   "--model_reasoning_effort max"
 
@@ -8488,7 +8484,7 @@ test_codex_app_case "Codex replies resume threads whose history exceeds the fram
    (.stderr | contains("frame exceeded") | not)'
 
 test_codex_app_case "An over-cap App Server answer fails only its request" \
-  "reply-history-oversized-old" \
+  "reply-oversized" \
   '(.data.reply.result.isError == true) and
    (.data.reply.result.structuredContent.code == "codex_app_server_error") and
    (.data.reply.result.structuredContent.message |
@@ -8828,16 +8824,6 @@ test_codex_app_case "Thread history reads legacy threads in place and explains a
    ([.appRequests[] | select(.method == "thread/turns/list" and
       .params.threadId == "thread-legacy")] | length == 1) and
    (.appSpawns | length == 1)'
-
-test_codex_app_case "Thread history before Codex 0.151 is read whole and paged locally" \
-  "threads-legacy" \
-  '([.appRequests[] | select(.method == "thread/read")][0].params.includeTurns == true) and
-   ([.appRequests[] | select(.method == "thread/turns/list" or
-      (.method == "thread/resume" and .params.threadId == "thread-listed"))] | length == 0) and
-   ([.appRequests[] | select(.method == "thread/fork")][0].params | has("excludeTurns") | not) and
-   (.data.read.result.structuredContent | tostring | contains("READ_OK")) and
-   (.data.read.result.structuredContent | tostring | contains("SECRET_REASONING") | not) and
-   (.data.fork.result.isError != true)'
 
 # Thread release: a finished thread is unsubscribed so Codex can unload it and
 # stop its per-thread MCP servers; an active goal keeps it loaded.
@@ -9343,6 +9329,8 @@ test_codex_app_case "An unroutable oversized App Server frame still restarts the
 test_codex_app_case "Closed schemas reject invalid calls before App Server work" \
   "invalid" \
   '(.data.invalid.error.code == -32602) and
+   (.data.oldModel.error.code == -32602) and
+   (.data.oldModel.error.data.issues | map(.argument) == ["model"]) and
    (.data.badGoal.error.code == -32602) and
    (.data.badResolve.error.code == -32602) and
    ([.appRequests[] | select(.method == "thread/start" or
@@ -9915,8 +9903,6 @@ else
   test_codex_percall_write "codex real App Server workspace-write grants writes"
   test_codex_unload_reaps_project_mcp "codex real App Server stops a released thread's project MCP server"
 fi
-
-. "$TEST_REPO_ROOT/test-codex-legacy.sh"
 
 test_no_registered_child_leaks "test suite leaves no provider stub children"
 

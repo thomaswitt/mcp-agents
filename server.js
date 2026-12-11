@@ -66,7 +66,7 @@ const DEFAULT_CLAUDE_TIMEOUT_MS = 900_000;
 const DEFAULT_CLAUDE_JOB_TIMEOUT_MS = 7_200_000;
 const DEFAULT_CODEX_TIMEOUT_MS = 7_200_000;
 const CLI_VERSION_PROBE_TIMEOUT_MS = 3_000;
-const DEFAULT_CODEX_MODEL = "gpt-6.2-astra";
+const DEFAULT_CODEX_MODEL = "gpt-6.3-astra";
 const DEFAULT_CODEX_MODEL_REASONING_EFFORT = "xhigh";
 const DEFAULT_CODEX_SANDBOX_MODE = "workspace-write";
 const DEFAULT_CODEX_APPROVAL_POLICY = "never";
@@ -88,7 +88,7 @@ const DEFAULT_HTTP_PORT = 8_765;
 const DEFAULT_HTTP_RUNTIME_IDLE_TIMEOUT_MS = 600_000;
 // Matches the stdio transport's per-frame read buffer limit.
 const MAX_HTTP_REQUEST_BODY_BYTES = 10 * 1024 * 1024;
-const MINIMUM_CODEX_VERSION = "0.149.1";
+const MINIMUM_CODEX_VERSION = "0.177.1";
 const CODEX_INTERACTION_TIMEOUT_MS = 10 * 60 * 1_000;
 const DEFAULT_CODEX_IDLE_TIMEOUT_MS = 600_000;
 // How long App Server gets to acknowledge a cancellation before the bridge
@@ -456,9 +456,6 @@ const CLI_BACKENDS = {
   codex: {
     passthrough: true,
   },
-  "codex-legacy": {
-    passthrough: true,
-  },
   browser: {
     passthrough: true,
     defaultTimeoutMs: DEFAULT_BROWSER_ACQUIRE_TIMEOUT_MS,
@@ -630,6 +627,7 @@ Usage: mcp-agents [options]
 
 Options:
   --provider <name>              CLI backend to use (${providers}) [default: codex]
+                                 Codex requires Codex CLI >= ${MINIMUM_CODEX_VERSION}
   --transport <stdio|http>       MCP transport [default: stdio]
   --http-port <port>             Loopback HTTP port [default: ${DEFAULT_HTTP_PORT}]
   --http-runtime-idle-timeout <secs>
@@ -642,8 +640,7 @@ Options:
   --sandbox_mode <mode>          Codex sandbox mode: read-only, workspace-write,
                                  danger-full-access [default: ${DEFAULT_CODEX_SANDBOX_MODE}]
   --approval_policy <policy>     Codex approval policy: untrusted, on-request,
-                                 never; codex-legacy also accepts on-failure
-                                 [default: ${DEFAULT_CODEX_APPROVAL_POLICY}]
+                                 never [default: ${DEFAULT_CODEX_APPROVAL_POLICY}]
   --codex-workspace-network=<b> Enable network access in workspace-write Codex
                                  sessions: true or false [default: ${DEFAULT_CODEX_WORKSPACE_NETWORK_ACCESS};
                                  env: ${CODEX_WORKSPACE_NETWORK_ACCESS_ENV}]
@@ -656,9 +653,7 @@ Options:
                                  are lifted into isolated codex sessions
                                  (approve-only tools; plugins stay off; codex
                                  only) [default: none; env: ${CODEX_PLUGINS_ENV}]
-  --goal <text>                  Native durable goal for codex; codex-legacy
-                                 approximates goals by injecting instructions
-                                 into each affected turn [default: none]
+  --goal <text>                  Native durable goal for codex [default: none]
   --codex_idle_timeout <secs>    Codex turn idle watchdog; 0 disables
                                  [default: ${DEFAULT_CODEX_IDLE_TIMEOUT_MS / 1000}]
   --codex_cancel_grace <secs>    How long codex may take to acknowledge a
@@ -1354,25 +1349,13 @@ function parseArgs() {
     }
   }
 
-  if (approvalPolicy === "on-failure" && provider !== "codex-legacy") {
-    writeStderr(
-      "error: --approval_policy on-failure is only supported by --provider codex-legacy; use on-request or never\n",
-    );
-    process.exit(1);
-  }
-
-  if (
-    command === "serve" && transport === "http" &&
-    ["browser", "codex-legacy"].includes(provider)
-  ) {
+  if (command === "serve" && transport === "http" && provider === "browser") {
     writeStderr(
       `error: HTTP transport is not supported by --provider ${provider}\n`,
     );
     process.exit(1);
   }
-  const approvalPolicies = provider === "codex-legacy"
-    ? ["untrusted", "on-failure", "on-request", "never"]
-    : ["untrusted", "on-request", "never"];
+  const approvalPolicies = ["untrusted", "on-request", "never"];
   if (approvalPolicy !== undefined && !approvalPolicies.includes(approvalPolicy)) {
     writeStderr(
       `error: --approval_policy must be ${approvalPolicies.join(", ")}\n`,
@@ -3836,7 +3819,7 @@ function codexModelProviderFrom(config) {
 
 /**
  * Probe the installed codex binary's version once at bridge startup.
- * @returns {{ major: number, minor: number, patch: number } | undefined}
+ * @returns {string | undefined}
  */
 function readCodexBinaryVersion() {
   try {
@@ -3845,50 +3828,25 @@ function readCodexBinaryVersion() {
       timeout: 3_000,
       encoding: "utf8",
     });
-    const match = /(\d+)\.(\d+)\.(\d+)/.exec(output);
-    if (!match) return undefined;
-    return {
-      major: Number(match[1]),
-      minor: Number(match[2]),
-      patch: Number(match[3]),
-    };
+    return /\b\d+\.\d+\.\d+(?:-[\w.-]+)?/u.exec(output)?.[0];
   } catch {
     return undefined;
   }
 }
 
 /**
- * Whether this codex accepts the scalar `agents.enabled` config key.
- *
- * Version-dependent on purpose (verified against codex-rs source history):
- *   - >= 0.145.0: `enabled` is an explicit Option<bool> — accepted, and the
- *     only gate that actually removes the collab tools there.
- *   - 0.102.0 – 0.144.x: `[agents]` flattens unreserved keys into a
- *     role-name -> role-table map, so a boolean `enabled` HARD-FAILS config
- *     parsing at startup and codex exits. Never emit it there; the
- *     `features.multi_agent` flag still gates the (experimental) collab tools.
- *   - < 0.102.0: unknown key/table, silently ignored either way.
- * An unknown version assumes modern codex: that fails toward subagents
- * staying OFF (the safety property) and any breakage is loud, never silent.
- * @param {{ major: number, minor: number } | undefined} version
+ * Compare against the minimum stable release, excluding its prereleases.
+ * @param {string} version
  * @returns {boolean}
  */
-function codexSupportsAgentsEnabledKey(version) {
-  if (!version) return true;
-  return version.major > 0 || version.minor >= 145;
-}
-
-/**
- * Whether `thread/resume` and `thread/fork` accept `excludeTurns` without
- * `experimentalApi`. It is stable from 0.151.0; older App Servers reject it
- * with -32600. Their legacy-history threads also answer far below the frame
- * cap, unlike the paginated threads 0.152 introduced.
- * @param {{ major: number, minor: number } | undefined} version
- * @returns {boolean}
- */
-function codexSupportsExcludeTurns(version) {
-  if (!version) return true;
-  return version.major > 0 || version.minor >= 151;
+function codexVersionSupported(version) {
+  const minimum = MINIMUM_CODEX_VERSION.split(".").map(Number);
+  const [core, prerelease] = version.split("-");
+  const parts = core.split(".").map(Number);
+  for (const [i, required] of minimum.entries()) {
+    if (parts[i] !== required) return parts[i] > required;
+  }
+  return prerelease === undefined;
 }
 
 /**
@@ -3902,7 +3860,7 @@ function toTomlString(value) {
 
 /**
  * Build the minimal config for the isolated Codex bridge runtime.
- * @param {{ model: string, modelReasoningEffort: string, sandboxMode: string, approvalPolicy: string, workspaceNetworkAccess: boolean, fastModeEnabled: boolean, agentsEnabledKeySupported: boolean, projectTrust: Record<string, { trust_level: string }>, mcpServers?: Record<string, Record<string, any>>, optionalStartupGraceMs?: string, modelProvider?: { id: string, table: Record<string, unknown> | undefined } }} opts
+ * @param {{ model: string, modelReasoningEffort: string, sandboxMode: string, approvalPolicy: string, workspaceNetworkAccess: boolean, fastModeEnabled: boolean, projectTrust: Record<string, { trust_level: string }>, mcpServers?: Record<string, Record<string, any>>, optionalStartupGraceMs?: string, modelProvider?: { id: string, table: Record<string, unknown> | undefined } }} opts
  * @returns {string}
  */
 function buildCodexBridgeConfig({
@@ -3912,7 +3870,6 @@ function buildCodexBridgeConfig({
   approvalPolicy,
   workspaceNetworkAccess,
   fastModeEnabled,
-  agentsEnabledKeySupported,
   projectTrust,
   mcpServers = {},
   optionalStartupGraceMs = "0",
@@ -3956,16 +3913,10 @@ function buildCodexBridgeConfig({
     "skill_mcp_dependency_install = false",
     ...(fastModeEnabled ? ["fast_mode = true"] : []),
     "",
-    // `features.multi_agent` alone is NOT a working off switch on Codex
-    // >= 0.145.0 — the flag is stabilized (on by default) and sessions still
-    // get the collab tools with it set to false. `agents.enabled = false` is
-    // the gate that actually removes them; keep both so older Codex versions
-    // stay disabled through the feature flag. Sessions opt back in per call
-    // with `allow_subagents` (see threadStartConfig). The [agents] line
-    // is version-gated: 0.102–0.144 hard-fail parsing a boolean there (see
-    // codexSupportsAgentsEnabledKey), and the feature flag still gates the
-    // collab tools on those versions.
-    ...(agentsEnabledKeySupported ? ["[agents]", "enabled = false", ""] : []),
+    // Only an explicit allow_subagents on thread/start opts back in.
+    "[agents]",
+    "enabled = false",
+    "",
     ...(Object.keys(projectTrust).length ? [stringifyToml({ projects: projectTrust })] : []),
     ...(Object.keys(mcpServers).length ? [stringifyToml({ mcp_servers: mcpServers })] : []),
     ...(modelProvider?.table
@@ -3982,12 +3933,10 @@ function buildCodexBridgeConfig({
  * Prepare the private parent for isolated Codex generation homes. The App
  * Server adapter passes its project-scoped external state path so copied
  * credentials never become reachable from the served workspace.
- * @param {string} [root]
+ * @param {string} root
  * @returns {string}
  */
-function prepareIsolatedCodexHomesRoot(
-  root = join(STARTUP_CWD, "tmp", "codex-homes"),
-) {
+function prepareIsolatedCodexHomesRoot(root) {
   mkdirSync(root, { recursive: true, mode: 0o700 });
 
   const rootStat = lstatSync(root);
@@ -4002,7 +3951,7 @@ function prepareIsolatedCodexHomesRoot(
 /**
  * Create an isolated Codex home that preserves auth but strips inherited MCP
  * servers, except the operator-allowlisted remote servers in `mcpServers`.
- * @param {{ homesRoot: string, sourceCodexHome: string, model: string, modelReasoningEffort: string, sandboxMode: string, approvalPolicy: string, workspaceNetworkAccess: boolean, fastModeEnabled: boolean, agentsEnabledKeySupported: boolean, projectTrust: Record<string, { trust_level: string }>, mcpServers?: Record<string, Record<string, any>>, optionalStartupGraceMs?: string, modelProvider?: { id: string, table: Record<string, unknown> | undefined } }} opts
+ * @param {{ homesRoot: string, sourceCodexHome: string, model: string, modelReasoningEffort: string, sandboxMode: string, approvalPolicy: string, workspaceNetworkAccess: boolean, fastModeEnabled: boolean, projectTrust: Record<string, { trust_level: string }>, mcpServers?: Record<string, Record<string, any>>, optionalStartupGraceMs?: string, modelProvider?: { id: string, table: Record<string, unknown> | undefined } }} opts
  * @returns {string}
  */
 function createIsolatedCodexHome({
@@ -4014,7 +3963,6 @@ function createIsolatedCodexHome({
   approvalPolicy,
   workspaceNetworkAccess,
   fastModeEnabled,
-  agentsEnabledKeySupported,
   projectTrust,
   mcpServers,
   optionalStartupGraceMs,
@@ -4057,7 +4005,6 @@ function createIsolatedCodexHome({
         approvalPolicy,
         workspaceNetworkAccess,
         fastModeEnabled,
-        agentsEnabledKeySupported,
         projectTrust,
         mcpServers,
         optionalStartupGraceMs,
@@ -7181,11 +7128,7 @@ async function createCodexRuntime({
     logErr(`[mcp-agents] Codex plugin allowlist: ${codexPlugins.join(", ")}`);
   }
   const codexVersion = readCodexBinaryVersion();
-  const versionText = codexVersion
-    ? `${codexVersion.major}.${codexVersion.minor}.${codexVersion.patch}`
-    : "unknown";
-  const agentsEnabledKeySupported = codexSupportsAgentsEnabledKey(codexVersion);
-  const excludeTurnsSupported = codexSupportsExcludeTurns(codexVersion);
+  const versionText = codexVersion ?? "unknown";
   const durableGoalsSupported = process.platform !== "win32";
   const bridgeId = randomUUID();
   const interactionStateCodec = createRequestStateCodec({
@@ -9523,7 +9466,6 @@ async function createCodexRuntime({
       approvalPolicy: resolvedApproval,
       workspaceNetworkAccess: resolvedNetwork,
       fastModeEnabled,
-      agentsEnabledKeySupported,
       projectTrust,
       mcpServers,
       optionalStartupGraceMs,
@@ -9562,11 +9504,7 @@ async function createCodexRuntime({
         "Codex App Server adapter could not determine the installed Codex version",
       );
     }
-    if (
-      codexVersion.major === 0 &&
-      (codexVersion.minor < 149 ||
-        (codexVersion.minor === 149 && codexVersion.patch < 1))
-    ) {
+    if (!codexVersionSupported(codexVersion)) {
       throw appError(
         "codex_app_server_incompatible",
         `Codex App Server adapter requires Codex >= ${MINIMUM_CODEX_VERSION}; found ${versionText}`,
@@ -9856,7 +9794,7 @@ async function createCodexRuntime({
           "thread/resume",
           // Nothing reads the history, and a long thread's history alone can
           // exceed the 10 MiB frame cap and take the whole child down.
-          excludeTurnsSupported ? { threadId, excludeTurns: true } : { threadId },
+          { threadId, excludeTurns: true },
           resumeTimeoutMs,
           {
             signal,
@@ -9908,7 +9846,7 @@ async function createCodexRuntime({
     };
     if (args.allow_subagents === true) {
       config.features = { multi_agent: true };
-      if (agentsEnabledKeySupported) config.agents = { enabled: true };
+      config.agents = { enabled: true };
     }
     return config;
   };
@@ -10592,34 +10530,20 @@ async function createCodexRuntime({
       })
       : [],
   });
-  // `page` is a thread/turns/list answer: Codex pages the history itself and
-  // its cursor is opaque. Without it, a full-history thread/read is paged here.
-  const sanitizeThread = (thread, { includeTurns = false, cursor, limit = 20, page } = {}) => {
+  const sanitizeThread = (thread, page) => {
     if (!thread || typeof thread !== "object") return {};
     const clean = {};
     for (const field of [
       "id", "preview", "modelProvider", "model", "reasoningEffort", "cwd", "createdAt",
       "updatedAt", "status", "archived", "name", "gitInfo",
     ]) if (thread[field] !== undefined) clean[field] = thread[field];
-    let restartCursor = cursor ?? null;
-    if (page) {
-      clean.turns = (Array.isArray(page.data) ? page.data : []).map(sanitizeTurn);
-      clean.nextCursor = typeof page.nextCursor === "string" ? page.nextCursor : null;
-    } else {
-      if (!includeTurns || !Array.isArray(thread.turns)) return clean;
-      const start = cursor ? Number(cursor) : 0;
-      const safeStart = Number.isInteger(start) && start >= 0 ? start : 0;
-      clean.turns = thread.turns.slice(safeStart, safeStart + limit).map(sanitizeTurn);
-      clean.nextCursor = safeStart + clean.turns.length < thread.turns.length
-        ? String(safeStart + clean.turns.length)
-        : null;
-      restartCursor = String(safeStart);
-    }
+    if (!page) return clean;
+    clean.turns = (Array.isArray(page.data) ? page.data : []).map(sanitizeTurn);
+    clean.nextCursor = typeof page.nextCursor === "string" ? page.nextCursor : null;
     const encoded = JSON.stringify(clean);
     if (Buffer.byteLength(encoded, "utf8") > MAX_CODEX_COMMENTARY_BYTES) {
       clean.turns = [];
       clean.historyTruncated = true;
-      clean.nextCursor = restartCursor;
     }
     return clean;
   };
@@ -11053,19 +10977,12 @@ async function createCodexRuntime({
       }
       if (params.name === "codex-thread-read") {
         const generationState = await ensureApp();
-        // Full history in one answer has no size bound; Codex pages it itself
-        // where it can (0.151.0 and later).
-        const paged = args.includeTurns === true && excludeTurnsSupported;
         const result = await requestApp(generationState, "thread/read", {
           threadId: args.threadId,
-          includeTurns: args.includeTurns === true && !paged,
+          includeTurns: false,
         });
-        if (!paged) {
-          const thread = sanitizeThread(result?.thread, {
-            includeTurns: args.includeTurns,
-            cursor: args.cursor,
-            limit: args.limit ?? 20,
-          });
+        if (!args.includeTurns) {
+          const thread = sanitizeThread(result?.thread);
           return toolResult(JSON.stringify(thread), { thread });
         }
         // Halve the page until its sanitized form fits one result.
@@ -11078,13 +10995,9 @@ async function createCodexRuntime({
               sortDirection: "asc",
               itemsView: "summary",
             });
-            const thread = sanitizeThread(result?.thread, { cursor: args.cursor, page });
-            if (!thread.historyTruncated) return thread;
-            if (limit === 1) {
-              // One turn alone is too large: skip it rather than stall paging.
-              thread.nextCursor = typeof page?.nextCursor === "string" ? page.nextCursor : null;
-              return thread;
-            }
+            const thread = sanitizeThread(result?.thread, page);
+            // Advance past a single oversized turn rather than stall paging.
+            if (!thread.historyTruncated || limit === 1) return thread;
           }
         };
         let thread;
@@ -11153,7 +11066,7 @@ async function createCodexRuntime({
           const request = { threadId: args.threadId };
           if (args.lastTurnId) request.lastTurnId = args.lastTurnId;
           // sanitizeThread drops the fork's turns anyway; see resumeThread.
-          if (method === "thread/fork" && excludeTurnsSupported) request.excludeTurns = true;
+          if (method === "thread/fork") request.excludeTurns = true;
           const result = await requestApp(
             generationState,
             method,
@@ -11695,33 +11608,6 @@ async function main() {
     } else {
       await runCodexAppServer(codexOptions);
     }
-    return;
-  }
-
-  if (providerName === "codex-legacy") {
-    logErr(
-      "[mcp-agents] WARNING: --provider codex-legacy is deprecated and uses " +
-        "the removable `codex mcp-server` transport; there is no fallback when " +
-        "that command disappears",
-    );
-    const { runCodexLegacy } = await import("./codex-legacy.js");
-    runCodexLegacy({
-      model,
-      modelReasoningEffort,
-      sandboxMode,
-      approvalPolicy,
-      workspaceNetworkAccess: resolveCodexWorkspaceNetworkAccess(
-        codexWorkspaceNetworkAccess,
-      ),
-      goal,
-      idleTimeoutMs: codexIdleTimeoutMs,
-      cancelGraceOverrideMs: codexCancelGraceMs,
-      statusIntervalOverrideMs: codexStatusIntervalMs,
-      hardTimeoutMs: defaultTimeoutMs,
-      registerFatalShutdown(handler) {
-        fatalShutdown = handler;
-      },
-    });
     return;
   }
 

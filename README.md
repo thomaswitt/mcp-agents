@@ -8,12 +8,10 @@
 > agent can delegate work to the other, request a second opinion, or run an
 > independent review without custom glue for each CLI.
 
-> ⚠️ OpenAI has [deprecated `codex mcp-server`](https://learn.chatgpt.com/docs/mcp-server).
-> The default `codex` provider keeps MCP at the `mcp-agents` boundary and uses
-> [`codex app-server`](https://learn.chatgpt.com/docs/app-server) privately
-> underneath. `codex-legacy` is a temporary compatibility lane while supported
-> Codex CLI releases still ship the deprecated command—not a foundation for new
-> setups.
+> **Using Codex with mcp-agents 0.39.0?** Install Codex CLI 0.177.1 or newer.
+> New sessions default to `gpt-6.3-astra`. Update any explicit Astra 6.2 pins.
+> If you used `--provider codex-legacy`, switch to `--provider codex`.
+> OpenAI [removed the native MCP command](https://github.com/openai/codex/releases/tag/rust-v0.154.0).
 
 Install one package, then add one MCP server entry per agent you want to expose.
 Each provider has its own tool surface. A client can start it over stdio or
@@ -58,7 +56,7 @@ every backend.
 
 - **Node.js 26 or newer**
 - For Claude Code → Codex:
-  [Codex CLI](https://github.com/openai/codex) 0.149.1 or newer,
+  [Codex CLI](https://github.com/openai/codex) 0.177.1 or newer,
   authenticated and available on Claude Code's `PATH`
 - For Codex → Claude Code:
   [Claude Code](https://docs.anthropic.com/en/docs/claude-code), authenticated
@@ -190,7 +188,7 @@ Use the Quickstart configuration above if you prefer this mode.
 
 HTTP is additive and opt-in. Each daemon serves one of the `codex`, `claude`,
 or `gemini` providers. Use a separate port and service for each additional
-provider. The raw `browser` and `codex-legacy` providers remain stdio-only.
+provider. The `browser` provider supports stdio only.
 
 Test the Codex daemon in a terminal first:
 
@@ -338,11 +336,9 @@ A LaunchAgent starts at login and stays running for that user's session.
 | --- | --- | --- |
 | `gemini` | Runs a Gemini-backed agent prompt | Google Antigravity CLI: `agy --sandbox -p <prompt>` |
 | `browser` | Proxies Chrome DevTools MCP to an operator-leased remote browser | `chrome-devtools-mcp --browserUrl <leased-loopback-CDP-url>` |
-| `codex-legacy` | Temporary compatibility with the former Codex bridge | Deprecated `codex mcp-server` |
 
 The browser provider is an advanced operational capability, not part of the
-normal Claude ↔ Codex setup. `codex-legacy` is not a recommended fallback and is
-never selected automatically.
+normal Claude ↔ Codex setup.
 
 ## Client configuration
 
@@ -404,7 +400,7 @@ configuration. To override Codex defaults at server startup:
         "--provider",
         "codex",
         "--model",
-        "gpt-6.2-astra",
+        "gpt-6.3-astra",
         "--model_reasoning_effort",
         "xhigh",
         "--codex-workspace-network=false"
@@ -415,7 +411,7 @@ configuration. To override Codex defaults at server startup:
 }
 ```
 
-Every initial `codex` call may select `gpt-6.2-astra` or `gpt-5.6-terra` and
+Every initial `codex` call may select `gpt-6.3-astra` or `gpt-5.6-terra` and
 `medium`, `high`, `xhigh`, or `max`. Omitted selectors use the server defaults;
 replies inherit the thread's model, effort, sandbox, and subagent policy. Other
 models, raw `config`, and per-call approval-policy arguments are rejected before
@@ -492,15 +488,13 @@ reported by `command -v node`.
 
 The default Codex provider is a wrapper-owned MCP server backed internally by
 the documented stdio JSONL interface of `codex app-server`. It requires Codex
-CLI 0.149.1 or newer. OpenAI currently labels App Server experimental and
+CLI 0.177.1 or newer. OpenAI currently labels App Server experimental and
 unsupported for production workloads, so the adapter treats it as a
 version-gated private dependency instead of exposing its protocol to MCP
 clients.
 
 The outer MCP connection owns initialization, discovery, validation, progress,
-jobs, and results; App Server stays lazy. There is no automatic fallback to
-native MCP because the providers have different durability, goal, recovery, and
-error semantics.
+jobs, and results. The bridge starts App Server only when needed.
 
 `initialize`, `tools/list`, `ping`, and wrapper-local status tools do not depend
 on a healthy Codex child. If a child exits, a later safe operation starts a new
@@ -508,11 +502,10 @@ generation against the same durable sessions. A dispatched turn is reported as
 `codex_outcome_unknown` and is never replayed automatically because it may
 already have changed the workspace.
 
-App Server frames are capped at 10 MiB. With Codex 0.151.0 or later the bridge
-asks for metadata only when it resumes or forks a thread, since a long
-thread's full history alone can exceed the cap. A frame over the cap fails only
-what it belongs to: the request it answers, or the turn whose answer it
-carried. Progress-only frames are dropped, and an approval request over the cap
+App Server frames are capped at 10 MiB. The bridge requests only metadata when
+resuming or forking a thread because its full history can exceed that cap.
+An oversized response fails only the corresponding request or turn.
+Progress-only frames are dropped, and an approval request over the cap
 is refused, which interrupts its turn. Only a frame that cannot be attributed
 safely, or the answer to a dispatched mutation, still restarts the child.
 
@@ -536,7 +529,7 @@ safely, or the answer to a dispatched mutation, still restarts the child.
 | `prompt` | string | yes | Initial user prompt |
 | `cwd` | absolute path | yes | Working directory |
 | `sandbox` | string | yes | `read-only`, `workspace-write`, or `danger-full-access` |
-| `model` | string | no | `gpt-6.2-astra` or `gpt-5.6-terra` |
+| `model` | string | no | `gpt-6.3-astra` or `gpt-5.6-terra` |
 | `model_reasoning_effort` | string | no | `medium`, `high`, `xhigh`, or `max` |
 | `allow_subagents` | boolean | no | Enable native in-process Codex subagents for this thread; default `false` |
 | `goal` | string | no | Set the native durable objective; `""` suppresses the server default |
@@ -553,7 +546,7 @@ Codex reported, in `structuredContent.modelSettings`:
 ```json
 {
   "reportedBy": "thread_start",
-  "model": { "requested": "gpt-6.2-astra", "reported": "gpt-6.2-astra", "status": "confirmed" },
+  "model": { "requested": "gpt-6.3-astra", "reported": "gpt-6.3-astra", "status": "confirmed" },
   "reasoningEffort": { "requested": "max", "reported": "max", "status": "confirmed" }
 }
 ```
@@ -599,7 +592,7 @@ Review targets are closed objects:
 ```
 
 Delivery is `inline` by default or `detached`. Thread reads and listings are
-bounded to 100 records per call. With Codex 0.151.0 or later,
+bounded to 100 records per call.
 `codex-thread-read` pages history through Codex, oldest turn first, with each
 turn's request and final answer, and its `cursor` is opaque. A page too large
 for one result is shrunk; a single turn too large on its own is skipped and
@@ -608,10 +601,9 @@ paginated thread that no turn is running on loads it briefly under its thread
 lease and releases it again: meanwhile replies, reviews, goal tools, forks, and
 archiving on that thread return `codex_thread_busy`, from the same bridge too,
 and the read returns `codex_thread_busy` while anything else holds the lease.
-An archived paginated thread cannot be loaded; restore it with
-`codex-thread-unarchive` to read its history. Older Codex reads the whole
-history and pages it locally. A listing's `preview` is usually the first user
-message, so treat thread-list output as conversation content. Returned history
+Restore an archived paginated thread with `codex-thread-unarchive` to read its
+history. A listing's `preview` is usually the first user message, so treat
+thread-list output as conversation content. Returned history
 is otherwise sanitized; the bridge does not expose raw App Server frames,
 hidden reasoning, config, arbitrary filesystem operations, or private native
 request IDs. Thread metadata carries Codex's configured `model` and
@@ -662,7 +654,7 @@ session files in that case; restart the bridge to build a fresh private index.
 | `--codex-session-retention-days <days>` | `30` for eligible `appServer` / `subAgentReview` sessions; `0` disables expiry | `MCP_AGENTS_CODEX_SESSION_RETENTION_DAYS` |
 | App Server initialization | `300000` ms; blank uses the default; invalid warns and uses the default; `0` clamps to `1` ms | `MCP_AGENTS_CODEX_APP_INIT_TIMEOUT_MS` |
 | Progress detail | `detailed`; `minimal` keeps content-free command and file-change wording; blank uses the default; invalid warns and uses the default | `MCP_AGENTS_CODEX_PROGRESS` |
-| `--model <model>` | `gpt-6.2-astra` | — |
+| `--model <model>` | `gpt-6.3-astra` | — |
 | `--model_reasoning_effort <effort>` | `xhigh` | — |
 | `--codex-workspace-network=true\|false` | `true` | `MCP_AGENTS_CODEX_WORKSPACE_NETWORK_ACCESS` |
 | `--codex-mcp-servers <names>` | none; comma-separated names of remote MCP servers to copy into isolated sessions ([details](#codex-app-server-backed-mcp)) | `MCP_AGENTS_CODEX_MCP_SERVERS` |
@@ -766,7 +758,7 @@ commands Codex runs do not see them by default; a trusted project's own
 `shell_environment_policy` can replace that exclusion.
 
 The bridge model (`--model`, the per-call `model`, or the default
-`gpt-6.2-astra` when the call names none) must be one the provider serves.
+`gpt-6.3-astra` when the call names none) must be one the provider serves.
 Profiles (`profile = "x"`) and `openai_base_url` are not mirrored.
 
 The minimal config strips the MCP servers of the user's own Codex config, unless
@@ -790,7 +782,7 @@ isolation exactly as before. The CLI flag wins over the environment variable
 `[A-Za-z0-9_-]+`, appear once, and not be `codex_apps` (a name Codex treats
 specially); an invalid setting is a startup error. The
 setting applies to `--provider codex` only: the flag is rejected for
-`codex-legacy`, `claude`, `gemini`, and `browser`, and the environment variable
+`claude`, `gemini`, and `browser`, and the environment variable
 is ignored there. With `--transport http`, the allowlist applies to every
 project root the daemon serves.
 
@@ -1023,8 +1015,8 @@ services. Codex does not provide a localhost-only switch: enabling it permits
 general outbound access while filesystem writes remain sandbox-bounded.
 
 Approval policy is server-owned and defaults to `never`. Accepted startup values
-are `untrusted`, `on-request`, and `never`. The old `on-failure` value is not
-supported by App Server and is rejected with a migration error.
+are `untrusted`, `on-request`, and `never`. Replace any old `on-failure`
+setting with `on-request` or `never`.
 
 App Server approvals and structured questions are correlated to their turn,
 assigned wrapper-owned interaction IDs, and resolved exactly once. A client that
@@ -1108,56 +1100,6 @@ already unloaded, an active goal is stored and continues at the next
 served project before it can start anything. Threads started with
 `allow_subagents` stay loaded for the life of the App Server, as their spawned
 workers do.
-
-</details>
-
-### `codex-legacy`: temporary native compatibility
-
-`codex-legacy` preserves the complete 0.28 native MCP bridge and runs the
-deprecated `codex mcp-server` command directly. It is a migration escape hatch,
-not a fallback. It receives security and compatibility fixes but no App
-Server-only capabilities, and any later removal will be called out as a
-breaking change.
-
-<details>
-<summary>Legacy behavior and migration details</summary>
-
-The provider retains `codex`, `codex-reply`, `codex-start`,
-`codex-reply-start`, `codex-status`, `codex-commentary`, `codex-result`,
-`codex-cancel`, and `codex-peek`, including native MCP framing, validation,
-auth handling, watchdogs, and connection-local jobs.
-
-It does not expose App Server-only steering, native goals, reviews, thread
-administration, structured interactions, durable project state, retention, or
-cross-reconnect recovery. Its `goal` behavior remains the legacy
-instruction/prompt transformation.
-
-Exact compatibility also preserves private homes beneath the server startup
-directory at `tmp/codex-homes/`. Those directories and copied auth files are
-permission-hardened and stale homes are swept, but the provider does not adopt
-the App Server provider's external durable-state design.
-
-To temporarily move an existing MCP entry back to native MCP, change only the
-provider argument:
-
-```json
-{
-  "mcpServers": {
-    "codex": {
-      "type": "stdio",
-      "command": "mcp-agents",
-      "args": ["--provider", "codex-legacy"],
-      "timeout": 7500000
-    }
-  }
-}
-```
-
-Keeping the server key as `codex` preserves client-side tool names such as
-`mcp__codex__codex`. Running both providers side by side requires two server
-keys and therefore two client namespaces; permission and hook rules matching
-the old namespace must then be updated. App Server state and retention flags
-are rejected by `codex-legacy` rather than silently ignored.
 
 </details>
 
@@ -1386,8 +1328,7 @@ npm link
 ```
 
 `npm link` symlinks `mcp-agents` into the active Node installation. Edits to
-`server.js` or `codex-legacy.js` then take effect immediately without a rebuild
-or reinstall.
+`server.js` then take effect immediately without a rebuild or reinstall.
 
 Benchmark launch through real temporary-project MCP configurations:
 
@@ -1421,16 +1362,14 @@ have Claude Code call `codex-start`, poll `codex-status`, and read
    - Codex exposes a wrapper-owned MCP surface and lazily starts App Server.
    - Antigravity exposes one blocking prompt tool.
    - Browser proxies a downstream Chrome DevTools MCP server.
-   - `codex-legacy` runs the sealed native MCP bridge.
 4. The client calls a tool with provider-specific arguments.
 5. The bridge normalizes lifecycle and results without leaking vendor protocols
    onto MCP stdout.
 
 Claude review jobs parse stream JSON. The Codex adapter correlates documented
 thread, turn, and item events into privacy-safe progress, durable thread IDs,
-and retained result pages. The legacy provider transforms and observes native
-MCP frames. The browser provider validates every result against its lease
-generation.
+and retained result pages. The browser provider validates every result against
+its lease generation.
 
 A small keepalive prevents a stdio bridge from exiting when stdin reaches EOF
 before an asynchronous subprocess registers an active handle. When that MCP

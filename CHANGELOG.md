@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.39.0] - 2026-12-11
+
+### Changed
+
+- **Breaking change.** The `codex` provider now requires Codex CLI 0.177.1
+  or newer. New sessions default to `gpt-6.3-astra` at `xhigh` effort.
+  If you pass `"model": "gpt-6.2-astra"` to `codex` or `codex-start`, switch
+  to `"model": "gpt-6.3-astra"` or omit `model` to use the server default.
+  `gpt-5.6-terra` remains available.
+
+### Removed
+
+- **Breaking change.** The `codex-legacy` provider has been removed. Switch
+  to `--provider codex` and replace `--approval_policy on-failure` with
+  `on-request` or `never`. Codex now uses App Server for all sessions.
+
 ## [0.38.0] - 2026-11-18
 
 ### Changed
