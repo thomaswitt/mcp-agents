@@ -77,6 +77,27 @@ const CODEX_WORKSPACE_NETWORK_ACCESS_ENV =
 const CODEX_RESERVED_SERVER_NAME = "codex_apps";
 const CODEX_MCP_SERVERS_ENV = "MCP_AGENTS_CODEX_MCP_SERVERS";
 const CODEX_PLUGINS_ENV = "MCP_AGENTS_CODEX_PLUGINS";
+const FORWARD_HEADERS_ENV = "MCP_AGENTS_FORWARD_HEADERS";
+// Request headers that look like credentials are never forwarded: startup
+// refuses entries whose own text looks like one, and every request is filtered
+// again by header name.
+const FORWARD_HEADERS_CREDENTIAL_RE =
+  /auth|key|token|secret|cookie|passw|credential|bearer|signature/iu;
+// Exact names and name prefixes that carry protocol, routing, proxy-identity, or
+// Codex's own request identity and so never travel as forwarded headers.
+// Prefixes are plain string prefixes; most end in "-", `accept` does not.
+const FORWARD_HEADERS_RESERVED_NAMES = [
+  "host", "connection", "keep-alive", "transfer-encoding", "te", "upgrade",
+  "user-agent", "originator", "forwarded", "via", "x-real-ip", "expect",
+  "trailer",
+];
+const FORWARD_HEADERS_RESERVED_PREFIXES = [
+  "x-mcp-agents-", "mcp-", "content-", "accept", "openai-", "chatgpt-",
+  "proxy-", "x-codex-", "x-openai-", "x-oai-", "x-forwarded-",
+];
+const MAX_FORWARDED_HEADERS = 16;
+const MAX_FORWARDED_HEADER_VALUE_LENGTH = 256;
+const MAX_FORWARDED_HEADER_NAME_LENGTH = 64;
 const CODEX_STATE_ROOT_ENV = "MCP_AGENTS_CODEX_STATE_ROOT";
 const CODEX_SESSION_RETENTION_DAYS_ENV =
   "MCP_AGENTS_CODEX_SESSION_RETENTION_DAYS";
@@ -653,6 +674,13 @@ Options:
                                  are lifted into isolated codex sessions
                                  (approve-only tools; plugins stay off; codex
                                  only) [default: none; env: ${CODEX_PLUGINS_ENV}]
+  --forward-headers <patterns>   Comma-separated header names (or prefixes ending
+                                 in *, such as X-Example-*) copied from each
+                                 incoming HTTP request onto the model requests of
+                                 the Codex thread that call starts or loads; needs a
+                                 custom model_provider in your Codex config
+                                 (codex with --transport http only; inert
+                                 otherwise) [default: none; env: ${FORWARD_HEADERS_ENV}]
   --goal <text>                  Native durable goal for codex [default: none]
   --codex_idle_timeout <secs>    Codex turn idle watchdog; 0 disables
                                  [default: ${DEFAULT_CODEX_IDLE_TIMEOUT_MS / 1000}]
@@ -977,7 +1005,7 @@ async function createHttpMcpHost({
  * --codex-mcp-servers, --goal,
  * --codex_idle_timeout, --codex_cancel_grace, --codex_status_interval, browser
  * provider settings, --timeout, and unknown flags.
- * @returns {{ command: "serve"|"http-auth-headers", provider: string, transport: "stdio"|"http", httpPort: number, httpRuntimeIdleTimeoutMs: number, httpTokenFile?: string, model?: string, modelReasoningEffort?: string, sandboxMode?: string, approvalPolicy?: string, codexWorkspaceNetworkAccess?: boolean, goal?: string, codexIdleTimeoutMs?: number, codexCancelGraceMs?: number, codexStatusIntervalMs?: number, codexStateRoot?: string, codexSessionRetentionDays?: number, codexMcpServers?: string, codexPlugins?: string, browserLeaseCommand?: string, browserCommand?: string, browserIdleTimeoutMs?: number, browserViewport?: string, browserAppPort?: number, browserLogFile?: string, browserAllowedUrlPatterns?: string[], defaultTimeoutMs?: number }}
+ * @returns {{ command: "serve"|"http-auth-headers", provider: string, transport: "stdio"|"http", httpPort: number, httpRuntimeIdleTimeoutMs: number, httpTokenFile?: string, model?: string, modelReasoningEffort?: string, sandboxMode?: string, approvalPolicy?: string, codexWorkspaceNetworkAccess?: boolean, goal?: string, codexIdleTimeoutMs?: number, codexCancelGraceMs?: number, codexStatusIntervalMs?: number, codexStateRoot?: string, codexSessionRetentionDays?: number, codexMcpServers?: string, codexPlugins?: string, forwardHeaders?: string, browserLeaseCommand?: string, browserCommand?: string, browserIdleTimeoutMs?: number, browserViewport?: string, browserAppPort?: number, browserLogFile?: string, browserAllowedUrlPatterns?: string[], defaultTimeoutMs?: number }}
  */
 function parseArgs() {
   const args = process.argv.slice(2);
@@ -1003,6 +1031,7 @@ function parseArgs() {
   let codexSessionRetentionDays;
   let codexMcpServers;
   let codexPlugins;
+  let forwardHeaders;
   let browserLeaseCommand;
   let browserCommand;
   let browserIdleTimeoutMs;
@@ -1028,6 +1057,10 @@ function parseArgs() {
     }
     if (arg.startsWith("--codex-plugins=")) {
       codexPlugins = arg.slice("--codex-plugins=".length);
+      continue;
+    }
+    if (arg.startsWith("--forward-headers=")) {
+      forwardHeaders = arg.slice("--forward-headers=".length);
       continue;
     }
     switch (arg) {
@@ -1155,6 +1188,13 @@ function parseArgs() {
           process.exit(1);
         }
         codexPlugins = args[++i];
+        break;
+      case "--forward-headers":
+        if (i + 1 >= args.length) {
+          writeStderr("error: --forward-headers requires a value\n");
+          process.exit(1);
+        }
+        forwardHeaders = args[++i];
         break;
       case "--goal":
         if (i + 1 >= args.length) {
@@ -1439,6 +1479,7 @@ function parseArgs() {
     codexSessionRetentionDays,
     codexMcpServers,
     codexPlugins,
+    forwardHeaders,
     browserLeaseCommand,
     browserCommand,
     browserIdleTimeoutMs,
@@ -1559,6 +1600,141 @@ function resolveCodexPlugins(cliValue) {
   const envValue = process.env[CODEX_PLUGINS_ENV];
   if (envValue === undefined) return [];
   return parseCodexPluginIds(envValue, CODEX_PLUGINS_ENV);
+}
+
+/**
+ * Parse a comma-separated `--forward-headers` list or terminate with a
+ * configuration error. Each entry is an exact header name or a prefix ending in
+ * `*`, matched case-insensitively. Entries that could match credential or
+ * protocol headers are refused. Empty input disables forwarding.
+ * @param {string} value
+ * @param {string} source Flag or environment variable name for the error text.
+ * @returns {{ name: string, prefix: boolean }[]} Lowercase names; a prefix omits the `*`.
+ */
+function parseForwardHeaderPatterns(value, source) {
+  if (value.trim() === "") return [];
+  const fail = (entry, reason) => {
+    writeStderr(`error: ${source} entry ${JSON.stringify(entry)} ${reason}\n`);
+    process.exit(1);
+  };
+  const patterns = [];
+  for (const raw of value.split(",")) {
+    const entry = raw.trim();
+    if (!/^[A-Za-z0-9-]+\*?$/u.test(entry)) {
+      fail(
+        entry,
+        'must be a header name or a prefix ending in "*", made of letters, digits and "-"',
+      );
+    }
+    const prefix = entry.endsWith("*");
+    const name = (prefix ? entry.slice(0, -1) : entry).toLowerCase();
+    if (name.length > MAX_FORWARDED_HEADER_NAME_LENGTH) {
+      fail(entry, `is longer than ${MAX_FORWARDED_HEADER_NAME_LENGTH} characters`);
+    }
+    if (prefix && name.length < 3) {
+      fail(entry, 'needs at least 3 characters before the "*"');
+    }
+    if (FORWARD_HEADERS_CREDENTIAL_RE.test(name)) {
+      fail(entry, "looks like a credential header and is refused");
+    }
+    const reservedPrefix = FORWARD_HEADERS_RESERVED_PREFIXES.some((reserved) =>
+      name.startsWith(reserved) || (prefix && reserved.startsWith(name)));
+    const reservedName = FORWARD_HEADERS_RESERVED_NAMES.some((reserved) =>
+      name === reserved || (prefix && reserved.startsWith(name)));
+    if (reservedPrefix || reservedName) {
+      fail(entry, "can match a protocol or reserved header and is refused");
+    }
+    patterns.push({ name, prefix });
+  }
+  const seen = new Set(
+    patterns.map(({ name, prefix }) => `${name}${prefix ? "*" : ""}`),
+  );
+  if (seen.size !== patterns.length) {
+    writeStderr(`error: ${source} lists an entry more than once\n`);
+    process.exit(1);
+  }
+  return patterns;
+}
+
+/**
+ * Resolve the `--forward-headers` patterns. A CLI value (even an empty one)
+ * wins over the environment variable; unset or blank disables forwarding.
+ * @param {string | undefined} cliValue
+ * @returns {{ name: string, prefix: boolean }[]}
+ */
+function resolveForwardHeaders(cliValue) {
+  if (cliValue !== undefined) {
+    return parseForwardHeaderPatterns(cliValue, "--forward-headers");
+  }
+  const envValue = process.env[FORWARD_HEADERS_ENV];
+  if (envValue === undefined) return [];
+  return parseForwardHeaderPatterns(envValue, FORWARD_HEADERS_ENV);
+}
+
+/**
+ * Select the headers of one incoming HTTP request that the operator allowed.
+ * Drops empty values, values with anything outside printable ASCII and space,
+ * values over the length cap, names over the name cap, and credential or
+ * reserved names (again, as a second line behind startup validation). The cap
+ * of 16 is applied later by `forwardedHeadersConfig`, after the names the
+ * provider configures are removed. Repeated request headers arrive joined with
+ * ", ". Values are returned for the thread's config only and are never logged.
+ * @param {{ name: string, prefix: boolean }[]} patterns
+ * @param {Iterable<[string, string]> | undefined} headers Fetch `Headers`.
+ * @returns {Record<string, string>} Lowercase header name to value.
+ */
+function collectForwardedHeaders(patterns, headers) {
+  const selected = {};
+  if (patterns.length === 0 || !headers) return selected;
+  for (const [rawName, value] of headers) {
+    const name = rawName.toLowerCase();
+    const matches = patterns.some((pattern) =>
+      pattern.prefix ? name.startsWith(pattern.name) : name === pattern.name);
+    if (!matches) continue;
+    if (name.length > MAX_FORWARDED_HEADER_NAME_LENGTH ||
+        !/^[a-z0-9-]+$/u.test(name) ||
+        FORWARD_HEADERS_CREDENTIAL_RE.test(name)) continue;
+    if (FORWARD_HEADERS_RESERVED_NAMES.includes(name) ||
+        FORWARD_HEADERS_RESERVED_PREFIXES.some((reserved) =>
+          name.startsWith(reserved))) continue;
+    if (typeof value !== "string" || value === "" ||
+        value.length > MAX_FORWARDED_HEADER_VALUE_LENGTH ||
+        !/^[\x20-\x7e]+$/u.test(value)) continue;
+    // The name is restricted to [a-z0-9-], so it cannot be a prototype key.
+    selected[name] = value;
+  }
+  return selected;
+}
+
+/**
+ * Build the per-thread `config` override that adds forwarded headers to the
+ * mirrored model provider's `http_headers`. Nested form: Codex merges it into
+ * the provider table, so `base_url`, `env_key` and the rest stay intact, and a
+ * provider id containing a dot cannot break a config path. A header the
+ * operator configured on the provider (`blocked`, lowercase) is never
+ * overridden by a client.
+ * @param {string | undefined} providerId
+ * @param {Record<string, string> | undefined} forwarded
+ * @param {Set<string> | undefined} blocked
+ * @returns {Record<string, unknown> | undefined}
+ */
+function forwardedHeadersConfig(providerId, forwarded, blocked) {
+  if (!providerId || !forwarded) return undefined;
+  // At most 16, the first by name: blocked names never use a slot.
+  const headers = Object.fromEntries(
+    Object.entries(forwarded)
+      .filter(([name]) => !blocked?.has(name))
+      .sort(([left], [right]) => (left < right ? -1 : 1))
+      .slice(0, MAX_FORWARDED_HEADERS),
+  );
+  if (Object.keys(headers).length === 0) return undefined;
+  // The provider id comes from config.toml and may be "__proto__".
+  const providers = {};
+  Object.defineProperty(providers, providerId, {
+    value: { http_headers: headers },
+    enumerable: true, configurable: true, writable: true,
+  });
+  return { model_providers: providers };
 }
 
 /**
@@ -3712,7 +3888,7 @@ function liftCodexPluginServers(id, sourcePlugins, sourceCodexHome, refuse) {
  * refused, because Codex could otherwise use the copied auth.json login for
  * the provider's host when requires_openai_auth is true.
  * @param {Record<string, unknown> | undefined} config
- * @returns {{ id: string, table: Record<string, unknown> | undefined } | undefined}
+ * @returns {{ id: string, table: Record<string, unknown> | undefined, headerNames?: string[] } | undefined}
  */
 function codexModelProviderFrom(config) {
   if (!config || !Object.hasOwn(config, "model_provider")) return undefined;
@@ -3814,7 +3990,11 @@ function codexModelProviderFrom(config) {
       skipped.map((key) => JSON.stringify(key)).join(", "),
     );
   }
-  return { id, table };
+  // Header names the operator configured, lowercase: a client never overrides one.
+  const headerNames = ["http_headers", "env_http_headers"].flatMap((key) =>
+    isTomlTable(sourceTable[key]) ? Object.keys(sourceTable[key]) : [])
+    .map((name) => name.toLowerCase());
+  return { id, table, headerNames };
 }
 
 /**
@@ -7024,7 +7204,7 @@ function createOversizeFrameScanner() {
  * Create the project-scoped Codex runtime independently from its MCP transport.
  * App Server request IDs, raw events, reasoning items, and private storage paths
  * never cross the outer MCP boundary.
- * @param {{ projectCwd?: string, model?: string, modelReasoningEffort?: string, sandboxMode?: string, approvalPolicy?: string, workspaceNetworkAccess?: boolean, idleTimeoutMs?: number, cancelGraceOverrideMs?: number, statusIntervalOverrideMs?: number, hardTimeoutMs?: number, goal?: string, stateRoot?: string, sessionRetentionDays?: number, codexMcpServers?: string[], codexPlugins?: string[] }} opts
+ * @param {{ projectCwd?: string, model?: string, modelReasoningEffort?: string, sandboxMode?: string, approvalPolicy?: string, workspaceNetworkAccess?: boolean, idleTimeoutMs?: number, cancelGraceOverrideMs?: number, statusIntervalOverrideMs?: number, hardTimeoutMs?: number, goal?: string, stateRoot?: string, sessionRetentionDays?: number, codexMcpServers?: string[], codexPlugins?: string[], forwardHeaders?: { name: string, prefix: boolean }[] }} opts
  */
 async function createCodexRuntime({
   projectCwd = STARTUP_CWD,
@@ -7042,6 +7222,7 @@ async function createCodexRuntime({
   sessionRetentionDays,
   codexMcpServers = [],
   codexPlugins = [],
+  forwardHeaders = [],
   confineWorkspaceToProject = false,
 }) {
   const resolvedModel = model || DEFAULT_CODEX_MODEL;
@@ -7127,6 +7308,7 @@ async function createCodexRuntime({
   if (codexPlugins.length > 0) {
     logErr(`[mcp-agents] Codex plugin allowlist: ${codexPlugins.join(", ")}`);
   }
+  let forwardHeadersLogged = false;
   const codexVersion = readCodexBinaryVersion();
   const versionText = codexVersion ?? "unknown";
   const durableGoalsSupported = process.platform !== "win32";
@@ -9495,7 +9677,33 @@ async function createCodexRuntime({
     const providerEnvKey = typeof modelProvider?.table?.env_key === "string"
       ? modelProvider.table.env_key
       : undefined;
-    return { codexHome, sqliteHome, initialAuth, providerEnvKey };
+    // Forwarded headers need a mirrored custom provider table to attach to.
+    const forwardProviderId = modelProvider?.table ? modelProvider.id : undefined;
+    if (forwardHeaders.length > 0 && forwardProviderId && !forwardHeadersLogged) {
+      forwardHeadersLogged = true;
+      logErr(
+        "[mcp-agents] Codex forwarded header patterns: " +
+          forwardHeaders
+            .map(({ name, prefix }) => `${name}${prefix ? "*" : ""}`)
+            .join(", "),
+      );
+    }
+    if (forwardHeaders.length > 0 && !forwardProviderId && !forwardHeadersLogged) {
+      forwardHeadersLogged = true;
+      logErr(
+        "[mcp-agents] --forward-headers is inert: " +
+          "the Codex config has no custom model_provider to mirror",
+      );
+    }
+    const forwardBlockedNames = new Set(modelProvider?.headerNames ?? []);
+    return {
+      codexHome,
+      sqliteHome,
+      initialAuth,
+      providerEnvKey,
+      forwardProviderId,
+      forwardBlockedNames,
+    };
   };
   const startApp = async () => {
     if (!codexVersion) {
@@ -9775,11 +9983,16 @@ async function createCodexRuntime({
   // A released thread that Codex is still unloading rejects thread/resume with
   // "is closing; retry …" until its shutdown finishes; retry that one refusal
   // with a bounded backoff, then the resume loads it fresh.
-  const resumeThread = async (generationState, threadId, { signal, deadlineAt }) => {
+  const resumeThread = async (
+    generationState,
+    threadId,
+    { signal, deadlineAt, forwarded },
+  ) => {
     const retryUntil = Math.min(
       deadlineAt ?? Infinity,
       Date.now() + CODEX_RESUME_CLOSING_RETRY_MS,
     );
+    const config = forwardedConfig(generationState, forwarded);
     let delayMs = 50;
     for (;;) {
       // Belt and braces: every outcome below re-holds the thread (success, the
@@ -9794,7 +10007,11 @@ async function createCodexRuntime({
           "thread/resume",
           // Nothing reads the history, and a long thread's history alone can
           // exceed the 10 MiB frame cap and take the whole child down.
-          { threadId, excludeTurns: true },
+          {
+            threadId,
+            excludeTurns: true,
+            ...(config ? { config } : {}),
+          },
           resumeTimeoutMs,
           {
             signal,
@@ -9840,9 +10057,17 @@ async function createCodexRuntime({
       }
     }
   };
-  const threadStartConfig = (args) => {
+  // Forwarded request headers as a per-thread config override, or undefined.
+  const forwardedConfig = (generationState, forwarded) =>
+    forwardedHeadersConfig(
+      generationState.forwardProviderId,
+      forwarded,
+      generationState.forwardBlockedNames,
+    );
+  const threadStartConfig = (args, generationState, forwarded) => {
     const config = {
       model_reasoning_effort: args.model_reasoning_effort ?? resolvedEffort,
+      ...forwardedConfig(generationState, forwarded),
     };
     if (args.allow_subagents === true) {
       config.features = { multi_agent: true };
@@ -9939,7 +10164,7 @@ async function createCodexRuntime({
       }
     }
   };
-  const runTurn = async (args, ctx, { reply = false, backgroundJob } = {}) => {
+  const runTurn = async (args, ctx, { reply = false, backgroundJob, forwarded } = {}) => {
     if (codexAuthInvalidated) throw appError(CODEX_AUTH_FAILURE_CODE, codexAuthFailureMessage());
     const signal = backgroundJob ? undefined : ctx.mcpReq.signal;
     const deadlineAt = backgroundJob?.deadlineAt ?? Date.now() + resolvedHardMs;
@@ -9973,7 +10198,11 @@ async function createCodexRuntime({
         // after dispatch may still subscribe, and must still be released.
         threadSubscribed = true;
         holdThread(generationState, threadId);
-        const resumed = await resumeThread(generationState, threadId, { signal, deadlineAt });
+        const resumed = await resumeThread(generationState, threadId, {
+          signal,
+          deadlineAt,
+          forwarded,
+        });
         modelSettings = readModelSettings("thread_resume", null, resumed);
         workspace ??= {
           cwd: resumed?.thread?.cwd,
@@ -10004,7 +10233,7 @@ async function createCodexRuntime({
             cwd: args.cwd,
             sandbox: args.sandbox,
             approvalPolicy: resolvedApproval,
-            config: threadStartConfig(args),
+            config: threadStartConfig(args, generationState, forwarded),
             ephemeral: false,
           },
           appMutationTimeoutMs,
@@ -10119,7 +10348,7 @@ async function createCodexRuntime({
     }
   };
 
-  const runReview = async (args, ctx, backgroundJob) => {
+  const runReview = async (args, ctx, backgroundJob, forwarded) => {
     if (codexAuthInvalidated) throw appError(CODEX_AUTH_FAILURE_CODE, codexAuthFailureMessage());
     const signal = backgroundJob ? undefined : ctx.mcpReq.signal;
     const deadlineAt = backgroundJob?.deadlineAt ?? Date.now() + resolvedHardMs;
@@ -10147,7 +10376,11 @@ async function createCodexRuntime({
       releaseSourceLease = acquireThreadLease(args.threadId, "review");
       sourceSubscribed = true;
       holdThread(generationState, args.threadId);
-      const resumed = await resumeThread(generationState, args.threadId, { signal, deadlineAt });
+      const resumed = await resumeThread(generationState, args.threadId, {
+        signal,
+        deadlineAt,
+        forwarded,
+      });
       workspace ??= {
         cwd: resumed?.thread?.cwd,
         sandbox: resumed?.thread?.sandbox,
@@ -10451,7 +10684,7 @@ async function createCodexRuntime({
       jobs.delete(evictable.shift().jobId);
     }
   };
-  const startBackground = async (kind, args) => {
+  const startBackground = async (kind, args, forwarded) => {
     pruneJobs();
     const activeCount = [...jobs.values()].filter((job) => !isTerminalJob(job)).length;
     if (activeCount >= maxActiveJobs || jobs.size >= maxRetainedJobs) {
@@ -10465,10 +10698,11 @@ async function createCodexRuntime({
     const job = createJob(kind);
     jobs.set(job.jobId, job);
     const work = kind === "review"
-      ? runReview(args, undefined, job)
+      ? runReview(args, undefined, job, forwarded)
       : runTurn(args, undefined, {
         reply: kind === "reply",
         backgroundJob: job,
+        forwarded,
       });
     void work.then((result) => finishJob(job, "completed", "completed", result)).catch((err) => {
       const code = err?.codexCode ?? "codex_job_failed";
@@ -10608,6 +10842,9 @@ async function createCodexRuntime({
       );
     }
     const args = params.arguments ?? {};
+    // Headers of this HTTP call only; values go into the new thread's config
+    // and nowhere else.
+    const forwarded = collectForwardedHeaders(forwardHeaders, ctx.http?.req?.headers);
     const hasContinuation = ctx.mcpReq.requestState() !== undefined ||
       ctx.mcpReq.inputResponses !== undefined;
     const canElicit = supportsFormElicitation(ctx);
@@ -10626,19 +10863,26 @@ async function createCodexRuntime({
         return await foregroundToolResponse(params, resumed.outcome, resumed.turn);
       }
       if (params.name === "codex") {
-        return await foregroundToolResponse(params, await runTurn(args, ctx));
+        return await foregroundToolResponse(params, await runTurn(args, ctx, { forwarded }));
       }
       if (params.name === "codex-reply") {
         return await foregroundToolResponse(
           params,
-          await runTurn(args, ctx, { reply: true }),
+          await runTurn(args, ctx, { reply: true, forwarded }),
         );
       }
-      if (params.name === "codex-start") return await startBackground("initial", args);
-      if (params.name === "codex-reply-start") return await startBackground("reply", args);
-      if (params.name === "codex-review-start") return await startBackground("review", args);
+      if (params.name === "codex-start") return await startBackground("initial", args, forwarded);
+      if (params.name === "codex-reply-start") {
+        return await startBackground("reply", args, forwarded);
+      }
+      if (params.name === "codex-review-start") {
+        return await startBackground("review", args, forwarded);
+      }
       if (params.name === "codex-review") {
-        return await foregroundToolResponse(params, await runReview(args, ctx));
+        return await foregroundToolResponse(
+          params,
+          await runReview(args, ctx, undefined, forwarded),
+        );
       }
       if (params.name === "codex-peek") {
         const now = Date.now();
@@ -10926,6 +11170,7 @@ async function createCodexRuntime({
               holdThread(generationState, args.threadId);
               const resumed = await resumeThread(generationState, args.threadId, {
                 signal: ctx.mcpReq.signal,
+                forwarded,
               });
               assertWorkspaceOutsideState(resumed?.thread?.cwd);
               assertWorkspaceInsideProject(resumed?.thread?.cwd, { required: true });
@@ -11026,7 +11271,10 @@ async function createCodexRuntime({
           });
           try {
             try {
-              await resumeThread(generationState, args.threadId, { signal: ctx.mcpReq.signal });
+              await resumeThread(generationState, args.threadId, {
+                signal: ctx.mcpReq.signal,
+                forwarded,
+              });
             } catch (err) {
               if (err?.appServerCode === -32600 && /\bis archived\b/iu.test(err?.message ?? "")) {
                 throw appError(
@@ -11066,7 +11314,11 @@ async function createCodexRuntime({
           const request = { threadId: args.threadId };
           if (args.lastTurnId) request.lastTurnId = args.lastTurnId;
           // sanitizeThread drops the fork's turns anyway; see resumeThread.
-          if (method === "thread/fork") request.excludeTurns = true;
+          if (method === "thread/fork") {
+            request.excludeTurns = true;
+            const config = forwardedConfig(generationState, forwarded);
+            if (config) request.config = config;
+          }
           const result = await requestApp(
             generationState,
             method,
@@ -11543,6 +11795,7 @@ async function main() {
     codexSessionRetentionDays,
     codexMcpServers: codexMcpServersSetting,
     codexPlugins: codexPluginsSetting,
+    forwardHeaders: forwardHeadersSetting,
     browserLeaseCommand,
     browserCommand,
     browserIdleTimeoutMs,
@@ -11565,6 +11818,8 @@ async function main() {
     return;
   }
 
+  const forwardHeaderPatterns = resolveForwardHeaders(forwardHeadersSetting);
+
   const backend = CLI_BACKENDS[providerName];
 
   if (!backend) {
@@ -11578,6 +11833,13 @@ async function main() {
     `[mcp-agents] starting (mcp_agents=${VERSION}, provider=${providerName}, ` +
       `transport=${transport}, node=${process.versions.node})`,
   );
+  if (forwardHeaderPatterns.length > 0) {
+    if (providerName !== "codex") {
+      logErr("[mcp-agents] --forward-headers is inert: it needs --provider codex");
+    } else if (transport !== "http") {
+      logErr("[mcp-agents] --forward-headers is inert: it needs --transport http");
+    }
+  }
 
   if (providerName === "codex") {
     const codexOptions = {
@@ -11597,6 +11859,7 @@ async function main() {
       sessionRetentionDays: codexSessionRetentionDays,
       codexMcpServers: resolveCodexMcpServers(codexMcpServersSetting),
       codexPlugins: resolveCodexPlugins(codexPluginsSetting),
+      forwardHeaders: transport === "http" ? forwardHeaderPatterns : [],
     };
     if (transport === "http") {
       await runCodexHttpServer({

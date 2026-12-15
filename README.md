@@ -321,6 +321,101 @@ A LaunchAgent starts at login and stays running for that user's session.
 
 </details>
 
+### Forwarding request headers to the model gateway
+
+With `--provider codex --transport http`, `--forward-headers <patterns>` (or
+`MCP_AGENTS_FORWARD_HEADERS`) copies selected headers of each incoming MCP
+request onto the model requests of the Codex thread that call loads. A gateway
+between Codex and the model can then attribute traffic to the calling client.
+It is off by default. A CLI value, even an empty one, overrides the
+environment variable.
+
+`<patterns>` is comma-separated. An entry is an exact header name or a prefix
+ending in `*`, matched case-insensitively. Names use letters, digits and `-`,
+are at most 64 characters (not counting a final `*`), and a prefix needs at least three characters before
+the `*`. Two layers refuse credential and protocol headers:
+
+- At startup the server refuses an entry whose own text contains a credential
+  word (`auth`, `key`, `token`, `secret`, `cookie`, `passw`, `credential`,
+  `bearer`, `signature`), or that is, or is a prefix of, a reserved name or
+  prefix: `host`, `connection`, `keep-alive`, `transfer-encoding`, `te`,
+  `upgrade`, `user-agent`, `originator`, `forwarded`, `via`, `x-real-ip`,
+  `expect`, `trailer`, and the prefixes `x-mcp-agents-`, `mcp-`, `content-`,
+  `accept`, `openai-`, `chatgpt-`, `proxy-`, `x-codex-`, `x-openai-`, `x-oai-`
+  and `x-forwarded-`. Startup cannot catch every prefix: `X-Example-*` is accepted
+  even though it could match `X-Example-Api-Key`.
+- On every request the server drops a matching header whose name contains a
+  credential word, is reserved, or is longer than 64 characters.
+
+A forwarded header is dropped when its name matches a key of the provider's
+`http_headers` or `env_http_headers` in `config.toml`, so a client never sets
+or overrides a header you configured. This holds even where Codex would send
+nothing for that name: the bridge does not mirror `http_headers`, and Codex
+skips an `env_http_headers` entry whose variable is unset. In those cases no
+header of that name is sent.
+
+Per call, at most 16 headers are sent. Names dropped for the provider reason
+above use no slot; when more than 16 remain, the first 16 in alphabetical
+order by lowercase name are kept. Empty values, values over 256
+characters and values with a tab, a control character or a non-ASCII character
+inside are dropped. A header repeated in the request arrives joined with `, `. Values
+are never logged and never written to bridge state files.
+
+The values come from the caller, and every client of the daemon shares one
+bearer token. Treat forwarded headers as attribution, not authentication. Do
+not forward a gateway vendor's whole prefix (the headers it reads for
+routing, caching or upstream selection); list exact names or a dedicated
+attribution prefix.
+
+Codex does not persist forwarded headers, and applies them only when it loads
+the thread:
+
+- `codex`, `codex-start` and `codex-thread-fork` pass the headers of their call.
+  The bridge releases a fork at once, so the first call that loads it decides
+  its headers.
+- `codex-reply`, `codex-reply-start`, `codex-review`, `codex-review-start`,
+  `codex-goal-set` and `codex-thread-read` pass their own headers on the resume
+  they trigger. That resume loads the thread only if Codex does not still have
+  it loaded (the bridge releases idle threads, and a daemon restart unloads all
+  of them).
+- A thread Codex still has loaded keeps the headers of whichever call loaded it,
+  including for a reply from another client. A reload by a call without
+  matching headers sends none. Threads started with `allow_subagents`, and forks
+  of them, stay loaded and keep the headers of the call that created them.
+
+The option needs a custom `model_provider` in your Codex `config.toml` (see the
+provider mirroring in the `codex` reference). Without one, and with the stdio
+transport or another provider, the option is accepted and inert, and the server
+logs one line saying why. With a custom provider, each project runtime logs
+the patterns once, when its Codex child first starts.
+
+```bash
+mcp-agents --provider codex --transport http --http-port 8765 \
+  --forward-headers 'X-Example-*,X-Trace-Id'
+```
+
+```json
+{
+  "mcpServers": {
+    "codex": {
+      "type": "http",
+      "url": "http://127.0.0.1:8765/mcp",
+      "headers": {
+        "X-Mcp-Agents-Project-Root": "${PWD}",
+        "X-Example-Team": "platform",
+        "X-Example-Job": "nightly-review"
+      },
+      "headersHelper": "/absolute/path/to/mcp-agents http-auth-headers",
+      "timeout": 7500000
+    }
+  }
+}
+```
+
+With a provider such as `base_url = "https://llm-gateway.example.com/v1"`, the
+gateway receives `x-example-team: platform` and `x-example-job: nightly-review`
+on the thread's model requests.
+
 ## Providers
 
 ### Primary providers
@@ -659,6 +754,7 @@ session files in that case; restart the bridge to build a fresh private index.
 | `--codex-workspace-network=true\|false` | `true` | `MCP_AGENTS_CODEX_WORKSPACE_NETWORK_ACCESS` |
 | `--codex-mcp-servers <names>` | none; comma-separated names of remote MCP servers to copy into isolated sessions ([details](#codex-app-server-backed-mcp)) | `MCP_AGENTS_CODEX_MCP_SERVERS` |
 | `--codex-plugins <ids>` | none; comma-separated `plugin@marketplace` ids of installed Codex plugins whose remote MCP servers are lifted into isolated sessions; plugins stay off ([details](#operator-allowlist-of-codex-plugins)) | `MCP_AGENTS_CODEX_PLUGINS` |
+| `--forward-headers <patterns>` | none; comma-separated header names or `Prefix-*` patterns copied from each HTTP call onto its Codex thread's model requests; HTTP transport and a custom `model_provider` only ([details](#forwarding-request-headers-to-the-model-gateway)) | `MCP_AGENTS_FORWARD_HEADERS` |
 | `--codex_idle_timeout <seconds>` | `600`; `0` disables | — |
 | `--codex_cancel_grace <seconds>` | `30` | `MCP_AGENTS_CODEX_CANCEL_GRACE_MS` |
 | `--codex_status_interval <seconds>` | `30` | `MCP_AGENTS_CODEX_STATUS_INTERVAL_MS` |
