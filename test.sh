@@ -989,6 +989,66 @@ test_codex_mcp_servers_env_error \
 test_codex_mcp_servers_env_error \
   "Codex MCP allowlist invalid CLI value fails despite a valid env value" "mobbin" \
   "comma-separated server names" "--codex-mcp-servers bad.name"
+test_cli_flag "--help shows the forward-headers flag" "--help" "--forward-headers"
+test_cli_error "--forward-headers without value"             "--forward-headers"                 "requires a value"
+test_cli_error "--forward-headers rejects dots"              "--forward-headers a.b"             "made of letters, digits"
+test_cli_error "--forward-headers rejects empty entries"     "--forward-headers X-Example-A,,X-Example-B" "made of letters, digits"
+test_cli_error "--forward-headers rejects a short prefix"    "--forward-headers x-*"             "at least 3 characters"
+test_cli_error "--forward-headers rejects duplicates"        "--forward-headers X-Example-*,x-example-*" "more than once"
+test_cli_error "--forward-headers rejects invalid inline"    "--forward-headers=a/b"             "made of letters, digits"
+for refused in authorization X-Example-Token X-Example-Api-Key X-Example-Secret cookie "X-Example-Auth*" \
+    x-mcp-agents-project-root "x-mcp*" mcp-session-id "mcp-*" host connection content-type "content-*" \
+    transfer-encoding te upgrade accept accept-language "acc*" user-agent originator openai-beta "openai-*" \
+    chatgpt-account-id "chatgpt-*" "hos*" "x-m*" x-codex-turn-state "x-codex*" x-openai-subagent x-oai-flags "x-oai*" "x-oa*" \
+    "x-openai*" forwarded via x-real-ip expect trailer x-forwarded-for "x-forwarded*" "x-f*" "x-o*" \
+    "x-c*" proxy-authorization; do
+  test_cli_error "--forward-headers refuses $refused" "--forward-headers $refused" "is refused"
+done
+echo "--- --forward-headers is inert with stdio, and env form validates ---"
+inert_stderr=$($TIMEOUT_CMD 5 $SERVER --forward-headers "X-Example-*" </dev/null 2>&1 >/dev/null) || true
+if echo "$inert_stderr" | grep -q "forward-headers is inert: it needs --transport http"; then
+  green "PASS: --forward-headers is inert with stdio"
+  PASS=$((PASS + 1))
+else
+  red "FAIL: --forward-headers is inert with stdio"
+  echo "  Stderr: $inert_stderr"
+  FAIL=$((FAIL + 1))
+fi
+env_stderr=$(env MCP_AGENTS_FORWARD_HEADERS="authorization" $SERVER 2>&1 >/dev/null </dev/null) || true
+if echo "$env_stderr" | grep -q "MCP_AGENTS_FORWARD_HEADERS entry .* is refused"; then
+  green "PASS: forward-headers env value is validated"
+  PASS=$((PASS + 1))
+else
+  red "FAIL: forward-headers env value is validated"
+  echo "  Stderr: $env_stderr"
+  FAIL=$((FAIL + 1))
+fi
+test_cli_error "--forward-headers rejects a name over 64 characters" \
+  "--forward-headers X-Example-$(printf 'n%.0s' $(seq 60))" "longer than 64"
+check_forward_headers_stderr() {
+  local label="$1" output="$2" expected="$3"
+  echo "--- $label ---"
+  if echo "$output" | grep -q "$expected"; then
+    green "PASS: $label"
+    PASS=$((PASS + 1))
+  else
+    red "FAIL: $label (expected '$expected' in stderr)"
+    echo "  Stderr: $output"
+    FAIL=$((FAIL + 1))
+  fi
+}
+check_forward_headers_stderr "--forward-headers inline form is accepted" \
+  "$($TIMEOUT_CMD 5 $SERVER --forward-headers=X-Example-* </dev/null 2>&1 >/dev/null || true)" \
+  "forward-headers is inert: it needs --transport http"
+check_forward_headers_stderr "--forward-headers name cap does not count the prefix star" \
+  "$($TIMEOUT_CMD 5 $SERVER --forward-headers="$(printf 'n%.0s' $(seq 64))*" </dev/null 2>&1 >/dev/null || true)" \
+  "forward-headers is inert: it needs --transport http"
+check_forward_headers_stderr "--forward-headers is inert with a non-codex provider" \
+  "$($TIMEOUT_CMD 5 $SERVER --provider claude --forward-headers X-Example-* </dev/null 2>&1 >/dev/null || true)" \
+  "forward-headers is inert: it needs --provider codex"
+check_forward_headers_stderr "An empty --forward-headers overrides an invalid env value" \
+  "$(env MCP_AGENTS_FORWARD_HEADERS=authorization $TIMEOUT_CMD 5 $SERVER --forward-headers "" </dev/null 2>&1 >/dev/null || true)" \
+  "starting (mcp_agents="
 test_cli_flag "--help shows Codex plugin allowlist flag" "--help" "--codex-plugins"
 test_cli_flag "--help shows Codex plugin allowlist environment" "--help" "MCP_AGENTS_CODEX_PLUGINS"
 test_cli_error "--codex-plugins without value"          "--codex-plugins"            "requires a value"
@@ -5677,6 +5737,16 @@ if (scenario === "pool") {
     'trust_level = "untrusted"',
   ].join("\n"));
 }
+if (scenario === "forward-headers") {
+  writeFileSync(`${testDir}/real-codex-home/config.toml`, [
+    'model_provider = "example"',
+    "[model_providers.example]",
+    'base_url = "http://127.0.0.1:9/v1"',
+    'env_key = "EXAMPLE_PROVIDER_KEY"',
+    'env_http_headers = { "X-Example-Tenant" = "EXAMPLE_TENANT" }',
+    'http_headers = { X-Example-Fixed = "fixed" }',
+  ].join("\n"));
+}
 const tokenFile = `${testDir}/bearer-token`;
 const port = await new Promise((resolve, reject) => {
   const probe = createServer();
@@ -5696,6 +5766,8 @@ const child = spawn(process.execPath, [
   "--http-runtime-idle-timeout", scenario === "pool" ? "10" : "0.15",
   "--codex-state-root", `${testDir}/state/mcp-agents/codex`,
   ...(scenario === "foreground-question" ? ["--approval_policy", "on-request"] : []),
+  ...(scenario.startsWith("forward-headers")
+    ? ["--forward-headers", "X-Example-*,x-trace-id"] : []),
 ], {
   cwd: serverDir,
   detached: true,
@@ -5792,7 +5864,7 @@ const countProjectRuntimes = () => {
     return 0;
   }
 };
-const openClient = async (projectRoot, era = "modern", { elicit = false } = {}) => {
+const openClient = async (projectRoot, era = "modern", { elicit = false, headers = {} } = {}) => {
   const versionNegotiation = era === "modern"
     ? { mode: { pin: "2026-07-28" } }
     : { mode: "legacy" };
@@ -5816,10 +5888,12 @@ const openClient = async (projectRoot, era = "modern", { elicit = false } = {}) 
     new URL(`http://127.0.0.1:${port}/mcp`),
     {
       requestInit: {
-        headers: {
-          Authorization: `Bearer ${readFileSync(tokenFile, "utf8").trim()}`,
-          "X-Mcp-Agents-Project-Root": projectRoot,
-        },
+        // An array of pairs may repeat a name; fetch joins the values.
+        headers: [
+          ["Authorization", `Bearer ${readFileSync(tokenFile, "utf8").trim()}`],
+          ["X-Mcp-Agents-Project-Root", projectRoot],
+          ...(Array.isArray(headers) ? headers : Object.entries(headers)),
+        ],
       },
     },
   );
@@ -6162,6 +6236,230 @@ try {
     if (!await waitFor(() => reapCount() > reapsBeforeCompletion)) {
       throw new Error("runtime was not reaped after its completed result was read");
     }
+  } else if (scenario === "forward-headers" || scenario === "forward-headers-inert") {
+    const project = `${testDir}/project-a`;
+    const stdinRequests = (method) =>
+      readJsonl(`${testDir}/app-stdin.jsonl`).filter((message) => message.method === method);
+    const canonical = (value) => JSON.stringify(value, (key, inner) =>
+      inner && typeof inner === "object" && !Array.isArray(inner)
+        ? Object.fromEntries(Object.entries(inner).sort(([left], [right]) => left < right ? -1 : 1))
+        : inner);
+    const assertEqual = (actual, expected, what) => {
+      if (canonical(actual) !== canonical(expected)) {
+        throw new Error(`${what}: expected ${canonical(expected)}, got ${canonical(actual)}`);
+      }
+    };
+    const matching = {
+      "X-Example-Team": "alpha",
+      "X-Example-Job": "job 7",
+      "X-Trace-Id": "trace-1",
+    };
+    const filtered = {
+      "X-Other": "not-listed",
+      "X-Example-Empty": "",
+      "X-Example-Tab": "a\tb",
+      "X-Example-Accent": "caf\u00e9",
+      "X-Example-Long": "x".repeat(257),
+      "X-Example-Token": "must-not-travel",
+      "X-Example-Api-Key": "must-not-travel",
+      // Names the operator configured on the provider are never overridden.
+      "X-Example-Tenant": "spoofed",
+      "X-Example-Fixed": "spoofed",
+      [`X-Example-${"n".repeat(60)}`]: "name-too-long",
+    };
+    const secret = "must-not-travel";
+    const client = await openClient(project, "modern", { headers: { ...matching, ...filtered } });
+    try {
+      assertToolText(await client.callTool({
+        name: "codex",
+        arguments: initialArgs(project, "with headers"),
+      }), "APP_SERVER_OK");
+    } finally {
+      await client.close();
+    }
+    const plain = await openClient(project);
+    try {
+      assertToolText(await plain.callTool({
+        name: "codex",
+        arguments: initialArgs(project, "without headers"),
+      }), "APP_SERVER_OK");
+    } finally {
+      await plain.close();
+    }
+    const starts = stdinRequests("thread/start");
+    assertEqual(starts.length, 2, "thread/start count");
+    const nextWith = async (method, count) => {
+      if (!await waitFor(() => stdinRequests(method).length >= count)) {
+        throw new Error(`no ${method} number ${count}`);
+      }
+      return stdinRequests(method)[count - 1];
+    };
+    if (scenario === "forward-headers-inert") {
+      for (const start of starts) {
+        if (Object.hasOwn(start.params.config, "model_providers")) {
+          throw new Error("inert forwarding still wrote a provider override");
+        }
+      }
+      if (!stderr.includes(
+        "--forward-headers is inert: the Codex config has no custom model_provider",
+      )) {
+        throw new Error(`missing inert log line: ${stderr}`);
+      }
+    } else {
+      if (!stderr.includes("Codex forwarded header patterns: x-example-*, x-trace-id")) {
+        throw new Error(`missing patterns log line: ${stderr}`);
+      }
+      assertEqual(starts[0].params.config, {
+        model_reasoning_effort: "high",
+        model_providers: { example: { http_headers: {
+          "x-example-team": "alpha",
+          "x-example-job": "job 7",
+          "x-trace-id": "trace-1",
+        } } },
+      }, "thread/start config with headers");
+      assertEqual(starts[1].params.config, { model_reasoning_effort: "high" },
+        "thread/start config without headers");
+
+      // A reply without matching headers resumes without any config.
+      const bareReply = await openClient(project);
+      try {
+        assertToolText(await bareReply.callTool({
+          name: "codex-reply",
+          arguments: { threadId: "thread-1", prompt: "bare" },
+        }), "APP_SERVER_OK");
+      } finally {
+        await bareReply.close();
+      }
+      if (Object.hasOwn(stdinRequests("thread/resume").at(-1).params, "config")) {
+        throw new Error("a reply without matching headers sent a resume config");
+      }
+
+      // A reply and a fork carry the headers of their own call.
+      const replyClient = await openClient(project, "modern", { headers: { "X-Example-Team": "beta" } });
+      try {
+        assertToolText(await replyClient.callTool({
+          name: "codex-reply",
+          arguments: { threadId: "thread-1", prompt: "continue" },
+        }), "APP_SERVER_OK");
+        await replyClient.callTool({
+          name: "codex-thread-fork",
+          arguments: { threadId: "thread-1" },
+        });
+      } finally {
+        await replyClient.close();
+      }
+      const expected = { model_providers: { example: { http_headers: { "x-example-team": "beta" } } } };
+      assertEqual(stdinRequests("thread/resume").at(-1).params.config, expected, "thread/resume config");
+      assertEqual(stdinRequests("thread/fork").at(-1).params.config, expected, "thread/fork config");
+
+      // Background starts, reviews and the other resume paths forward too.
+      const bgHeaders = { "X-Example-Team": "gamma" };
+      const bgExpected = {
+        model_providers: { example: { http_headers: { "x-example-team": "gamma" } } },
+      };
+      const bgClient = await openClient(project, "modern", { headers: bgHeaders });
+      // A background job holds its thread's lease until it is terminal.
+      const settleJob = async (called) => {
+        const jobId = called.structuredContent?.jobId;
+        if (!jobId) return;
+        for (let attempt = 0; attempt < 30; attempt += 1) {
+          const status = await bgClient.callTool({
+            name: "codex-status",
+            arguments: { jobId, cursor: 0, wait_ms: 200 },
+          });
+          if (["canceled", "failed", "completed"].includes(status.structuredContent?.state)) return;
+        }
+        throw new Error(`job ${jobId} never became terminal`);
+      };
+      try {
+        const startsBefore = stdinRequests("thread/start").length;
+        await settleJob(await bgClient.callTool({
+          name: "codex-start",
+          arguments: initialArgs(project, "background"),
+        }));
+        assertEqual(
+          (await nextWith("thread/start", startsBefore + 1)).params.config.model_providers,
+          bgExpected.model_providers,
+          "codex-start config",
+        );
+        for (const [name, args] of [
+          ["codex-reply-start", { threadId: "thread-1", prompt: "bg reply" }],
+          ["codex-review-start", {
+            threadId: "thread-1",
+            target: { type: "custom", instructions: "review" },
+          }],
+          ["codex-review", {
+            threadId: "thread-1",
+            target: { type: "custom", instructions: "review" },
+          }],
+          ["codex-thread-read", { threadId: "thread-1", includeTurns: true }],
+          ["codex-goal-set", { threadId: "thread-1", objective: "keep going" }],
+        ]) {
+          const before = stdinRequests("thread/resume").length;
+          const called = await bgClient.callTool({ name, arguments: args });
+          if (called.isError) throw new Error(`${name}: ${JSON.stringify(called)}`);
+          assertEqual(
+            (await nextWith("thread/resume", before + 1)).params.config,
+            bgExpected,
+            `${name} resume config`,
+          );
+          await settleJob(called);
+        }
+      } finally {
+        await bgClient.close();
+      }
+
+      // A repeated request header arrives joined with a comma and a space.
+      const dupClient = await openClient(project, "modern", {
+        headers: [["X-Example-Dup", "a"], ["X-Example-Dup", "b"]],
+      });
+      try {
+        const before = stdinRequests("thread/start").length;
+        await dupClient.callTool({ name: "codex", arguments: initialArgs(project, "dup") });
+        assertEqual(
+          (await nextWith("thread/start", before + 1)).params.config.model_providers.example.http_headers,
+          { "x-example-dup": "a, b" },
+          "repeated header",
+        );
+      } finally {
+        await dupClient.close();
+      }
+
+      // At most 16 headers: the first 16 in alphabetical order, whatever the
+      // order the client sent them in.
+      const many = Object.fromEntries(
+        Array.from({ length: 20 }, (_, index) => 19 - index)
+          .map((index) => [`X-Example-N${String(index).padStart(2, "0")}`, "v"]),
+      );
+      // Names the provider configures sort before the others but use no slot.
+      many["X-Example-Fixed"] = "spoofed";
+      many["X-Example-Tenant"] = "spoofed";
+      const manyClient = await openClient(project, "modern", { headers: many });
+      try {
+        assertToolText(await manyClient.callTool({
+          name: "codex",
+          arguments: initialArgs(project, "many headers"),
+        }), "APP_SERVER_OK");
+      } finally {
+        await manyClient.close();
+      }
+      assertEqual(
+        Object.keys(stdinRequests("thread/start").at(-1).params.config.model_providers.example.http_headers).sort(),
+        Array.from({ length: 16 }, (_, index) => `x-example-n${String(index).padStart(2, "0")}`),
+        "forwarded header cap keeps the first 16 by name",
+      );
+    }
+    // Values reach the thread's config only: never the log, never state files.
+    if (stderr.includes(secret) || stderr.includes("alpha") || stderr.includes("trace-1")) {
+      throw new Error("a forwarded header value reached the log");
+    }
+    const grep = spawn("grep", ["-rlE", "alpha|trace-1|job 7", `${testDir}/state`]);
+    const grepOut = await new Promise((resolve) => {
+      let out = "";
+      grep.stdout.on("data", (chunk) => { out += chunk; });
+      grep.on("close", () => resolve(out));
+    });
+    if (grepOut.trim() !== "") throw new Error(`a header value reached state files: ${grepOut}`);
   } else if (scenario === "active-request" || scenario === "shutdown-active") {
     const client = await openClient(`${testDir}/project-a`);
     const openCall = client.callTool({
@@ -8199,6 +8497,10 @@ test_codex_http_case "Codex HTTP foreground questions survive their input_requir
   "foreground-question"
 test_codex_http_case "Codex HTTP confines turns and goal changes to the routed project root" \
   "containment"
+test_codex_http_case "Codex HTTP forwards matching request headers onto the started thread's provider" \
+  "forward-headers"
+test_codex_http_case "Codex HTTP forwarding is inert without a custom model provider" \
+  "forward-headers-inert"
 test_codex_http_case "Codex HTTP retains runtimes while background jobs are active" \
   "active"
 test_codex_http_case "Codex HTTP keeps a runtime until its completed result is read" \
