@@ -5,17 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.40.0] - 2026-12-15
 
 ### Added
 
-- `--forward-headers <patterns>` (`MCP_AGENTS_FORWARD_HEADERS`) copies selected
-  headers of each incoming HTTP request onto the model requests of the Codex
-  thread that call starts, so an LLM gateway can attribute traffic to the
-  calling client. It works with `--provider codex --transport http` and a custom
-  `model_provider`, refuses credential and protocol header names at startup,
-  and is off by default. Codex applies the headers only when it loads a
-  thread, so a reload by a call without them sends none.
+- `--forward-headers <patterns>` (`MCP_AGENTS_FORWARD_HEADERS`) lets an LLM
+  gateway attribute model requests to the calling client. Forwarding is off by
+  default and requires `--provider codex --transport http` and a custom
+  `model_provider`. The server rejects credential and protocol header names at
+  startup. Codex keeps the selected headers from the request that loaded the
+  thread until it unloads. Reloading without matching headers clears them.
 
 ## [0.39.0] - 2026-12-11
 

@@ -8,7 +8,7 @@
 > agent can delegate work to the other, request a second opinion, or run an
 > independent review without custom glue for each CLI.
 
-> **Using Codex with mcp-agents 0.39.0?** Install Codex CLI 0.177.1 or newer.
+> **Using Codex with mcp-agents 0.39.0 or later?** Install Codex CLI 0.177.1 or newer.
 > New sessions default to `gpt-6.3-astra`. Update any explicit Astra 6.2 pins.
 > If you used `--provider codex-legacy`, switch to `--provider codex`.
 > OpenAI [removed the native MCP command](https://github.com/openai/codex/releases/tag/rust-v0.154.0).
