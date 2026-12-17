@@ -6613,12 +6613,15 @@ try {
       const settleJob = async (called) => {
         const jobId = called.structuredContent?.jobId;
         if (!jobId) return;
+        let cursor = called.structuredContent.cursor;
         for (let attempt = 0; attempt < 30; attempt += 1) {
           const status = await bgClient.callTool({
             name: "codex-status",
-            arguments: { jobId, cursor: 0, wait_ms: 200 },
+            arguments: { jobId, cursor, wait_ms: 200 },
           });
+          if (status.isError) throw new Error(`codex-status: ${JSON.stringify(status)}`);
           if (["canceled", "failed", "completed"].includes(status.structuredContent?.state)) return;
+          cursor = status.structuredContent.cursor;
         }
         throw new Error(`job ${jobId} never became terminal`);
       };
