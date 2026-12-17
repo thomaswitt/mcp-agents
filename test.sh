@@ -22,6 +22,7 @@ export MCP_AGENTS_TEST_CHILD_REGISTRY="$TEST_CHILD_REGISTRY"
 # An exported allowlist in the caller's shell must not leak into unrelated cases.
 unset MCP_AGENTS_CODEX_MCP_SERVERS
 unset MCP_AGENTS_CODEX_PLUGINS
+unset MCP_AGENTS_CLAUDE_ALLOW_MODELS MCP_AGENTS_CLAUDE_DENY_MODELS
 
 green() { printf '\033[32m%s\033[0m\n' "$*"; }
 red()   { printf '\033[31m%s\033[0m\n' "$*"; }
@@ -971,6 +972,15 @@ test_cli_flag "-v prints version"           "-v"        "mcp-agents v"
 test_cli_error "--bogus exits with error"   "--bogus"   "unknown option"
 test_cli_error "--provider without value"                  "--provider"                 "requires a value"
 test_cli_error "--model without value"                     "--model"                    "requires a value"
+test_cli_flag "--help shows Claude allowlist" "--help" "MCP_AGENTS_CLAUDE_ALLOW_MODELS"
+test_cli_flag "--help shows Claude denylist" "--help" "MCP_AGENTS_CLAUDE_DENY_MODELS"
+test_cli_error "Claude filters require Claude" "--claude-deny-models fable" "only supported by --provider claude"
+test_cli_error "Claude filters require a value" "--provider claude --claude-allow-models" "requires a value"
+test_cli_error "Claude filters reject repeated flags" "--provider claude --claude-deny-models fable --claude-deny-models=opus" "more than once"
+test_cli_error "Claude filters reject typos" "--provider claude --claude-deny-models=fabl" "comma-separated Claude families"
+test_cli_error "Claude filters reject empty entries" "--provider claude --claude-allow-models opus,,sonnet" "comma-separated Claude families"
+test_cli_error "Claude filters reject an empty selection" "--provider claude --claude-allow-models opus --claude-deny-models claude-opus-5-5" "no permitted model"
+MCP_AGENTS_CLAUDE_ALLOW_MODELS="" test_cli_error "An empty Claude allowlist fails closed" "--provider claude" "MCP_AGENTS_CLAUDE_ALLOW_MODELS"
 test_cli_error "--model_reasoning_effort without value"    "--model_reasoning_effort"   "requires a value"
 test_cli_error "--sandbox_mode without value"              "--sandbox_mode"             "requires a value"
 test_cli_error "--approval_policy without value"           "--approval_policy"          "requires a value"
@@ -1207,7 +1217,7 @@ test_claude_tools_schema "Claude job tools expose closed operational schemas" \
       (.required == ["prompt","cwd"]) and
       ((.properties | keys | sort) == ["cwd","model","prompt"]) and
       (.properties.model.default == "claude-opus-5-5") and
-      (.properties.model.enum == ["claude-opus-5-5","claude-fable-5-2"]) and
+      (.properties.model.enum == ["claude-opus-5-5","claude-sonnet-5-5","claude-fable-5-2"]) and
       (.properties.cwd.type == "string")) and
     ($t["claude-status"].inputSchema |
       (.additionalProperties == false) and
@@ -1230,7 +1240,7 @@ test_claude_tools_schema "legacy claude_code keeps prompt and caller timeout com
    ($s.required == ["prompt"]) and
    (($s.properties | keys | sort) == ["model","prompt","timeout_ms"]) and
    ($s.properties.model.default == "claude-opus-5-5") and
-   ($s.properties.model.enum == ["claude-opus-5-5","claude-fable-5-2"]) and
+   ($s.properties.model.enum == ["claude-opus-5-5","claude-sonnet-5-5","claude-fable-5-2"]) and
    ($s.properties.timeout_ms.minimum == 1) and
    ($s.properties.timeout_ms.default == 900000) and
    ($s.properties.timeout_ms.description | contains("Omit"))'
@@ -1988,7 +1998,8 @@ const quotaResponse = () => {
     payload = { type: "result", is_error: false, result: "QUOTA_DEFAULT_OK" };
     code = 0;
   }
-  if (model === "default" && !prompt.includes("REPEAT")) {
+  if ((model === "default" && !prompt.includes("REPEAT")) ||
+      (prompt === "QUOTA_FILTERED" && model === "claude-sonnet-5-5")) {
     payload = { type: "result", is_error: false, result: "QUOTA_DEFAULT_OK" };
     code = 0;
     if (prompt.includes("EMPTY_AFTER") &&
@@ -2195,7 +2206,7 @@ import {
   writeFileSync,
 } from "node:fs";
 
-const [stubDir, serverDir, scenario] = process.argv.slice(2);
+const [stubDir, serverDir, scenario, ...flags] = process.argv.slice(2);
 const captureDir = `${stubDir}/captures`;
 mkdirSync(captureDir, { recursive: true });
 const terminalStates = new Set(["completed", "failed", "canceled"]);
@@ -2220,7 +2231,7 @@ if (scenario.startsWith("proxy-")) {
   }));
   symlinkSync(`${stubDir}/user.json`, `${dir}/settings.json`);
 }
-const child = spawn("node", ["server.js", "--provider", "claude"], {
+const child = spawn("node", ["server.js", "--provider", "claude", ...flags], {
   cwd: serverDir,
   env: {
     ...env,
@@ -2415,7 +2426,24 @@ try {
   }, 1);
   send({ jsonrpc: "2.0", method: "notifications/initialized" });
 
-  if (scenario === "proxy-invalid") {
+  if (scenario === "models" || scenario === "models-sonnet") {
+    const listed = await request("tools/list", {});
+    data.tools = listed.result.tools.filter(({ name }) => ["claude_code", "claude-start"].includes(name));
+    const blocked = scenario === "models" ? "claude-fable-5-2" : "claude-opus-5-5";
+    for (const name of ["claude_code", "claude-start"]) {
+      data.invalid.push(await callTool(name, { prompt: "NORMAL", cwd: serverDir, model: blocked }));
+    }
+    data.legacy = await callTool("claude_code", { prompt: "LEGACY" });
+    const job = await startJob("NORMAL", scenario === "models" ? "claude-sonnet-5-5" : undefined);
+    await statusUntilTerminal(job.jobId);
+    await result(job.jobId);
+  } else if (scenario === "models-quota") {
+    const model = "claude-fable-5-2";
+    data.legacy = await callTool("claude_code", { prompt: "QUOTA_FILTERED", model });
+    const job = await startJob("QUOTA_FILTERED", model);
+    await statusUntilTerminal(job.jobId);
+    await result(job.jobId);
+  } else if (scenario === "proxy-invalid") {
     for (const patch of [
       { ANTHROPIC_BASE_URL: undefined }, { ANTHROPIC_AUTH_TOKEN: "" },
       { ANTHROPIC_AUTH_TOKEN: "invalid\nSENTINEL_PROXY_TOKEN" },
@@ -2785,7 +2813,7 @@ test_claude_job() {
   set +e
   summary=$(
     $TIMEOUT_CMD 9 node "$tmpdir/claude-job-driver.mjs" \
-      "$tmpdir" "$(pwd)" "$scenario" 2>/dev/null
+      "$tmpdir" "$(pwd)" "$scenario" "${@:4}" 2>/dev/null
   )
   status=$?
   set -e
@@ -8245,6 +8273,47 @@ test_closed_stderr_shutdown "closed stderr exits without an EPIPE shutdown spin"
 test_oversized_frame_shutdown "an over-limit frame shuts down instead of orphaning the bridge"
 
 # Stub-based Claude one-shot review tests (fast — no real Claude needed).
+claude_filtered_models='
+  def arg($flag): .meta.argv | .[index($flag) + 1];
+  (if .scenario == "models" then ["claude-opus-5-5","claude-sonnet-5-5"]
+   else ["claude-sonnet-5-5"] end) as $ids |
+  (.data.tools | length == 2) and
+  (.data.tools | all(
+    (tostring | test("fable"; "i") | not) and
+    (.inputSchema.properties.model | .enum == $ids and .default == $ids[0]))) and
+  (.data.invalid | length == 2) and
+  (.data.invalid | all(.result.isError and .result.structuredContent.code == "invalid_arguments" and
+    .result.structuredContent.issues[0].problem == ("must be one of: " + ($ids | join(", "))))) and
+  (.data.legacy.result.content[0].text == "LEGACY_CLAUDE_OK") and
+  (.data.results[0].result.structuredContent.text == "CLAUDE_REVIEW_OK") and
+  ([.captures[] | arg("--model")] == [$ids[0], "claude-sonnet-5-5"]) and
+  (.captures | all(
+    (.meta.argv | index("--fallback-model") == null) and
+    (arg("--settings") | fromjson | .availableModels == $ids) and
+    (if .meta.streaming then (arg("--settings") | fromjson | .disableAllHooks) else true end)))'
+test_claude_job "Claude denies the Fable family in both tools" models \
+  "$claude_filtered_models" --claude-deny-models fable
+MCP_AGENTS_CLAUDE_ALLOW_MODELS=" Opus, SONNET " test_claude_job \
+  "Claude permits only configured families" models "$claude_filtered_models"
+MCP_AGENTS_CLAUDE_ALLOW_MODELS=fable MCP_AGENTS_CLAUDE_DENY_MODELS=opus test_claude_job \
+  "Claude CLI overrides the matching list and denial wins over allowance" models-sonnet \
+  "$claude_filtered_models" --claude-allow-models=opus,claude-sonnet-5-5
+test_claude_job "Claude pins Fable fallbacks and quota retries to an allowed ID" models-quota \
+  'def arg($flag): .meta.argv | .[index($flag) + 1];
+   ["claude-fable-5-2","claude-sonnet-5-5"] as $attempts |
+   ([.captures[] | arg("--model")] == ($attempts + $attempts)) and
+   (.captures | all(if arg("--model") == "claude-fable-5-2"
+     then arg("--fallback-model") == "claude-sonnet-5-5"
+     else (.meta.argv | index("--fallback-model") == null) end)) and
+   (.data.legacy.result.content[0].text == "QUOTA_DEFAULT_OK") and
+   (.data.results[0].result.structuredContent.text == "QUOTA_DEFAULT_OK")' \
+  --claude-deny-models=opus
+test_claude_job "Claude skips both fallbacks with only Fable permitted" models-quota \
+  '(.captures | length == 2) and
+   (.captures | all(.meta.argv | index("--fallback-model") == null and .[index("--model")+1] == "claude-fable-5-2")) and
+   .data.legacy.result.isError and .data.results[0].result.isError' \
+  --claude-allow-models fable
+
 for proxy_case in default custom https parent invalid; do
   test_claude_job "Claude review proxy settings: $proxy_case" "proxy-$proxy_case" \
     'def setting($name): (.meta.argv | .[index($name) + 1]);

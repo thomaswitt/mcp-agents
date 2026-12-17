@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `claude_code` and `claude-start` now offer Sonnet 5.5 alongside Opus 5.5
+  and Fable 5.2. Use `--claude-deny-models fable` or
+  `--claude-allow-models opus,sonnet` to restrict model selection and
+  automatic retries by family or exact model ID.
+
 ## [0.50.0] - 2026-12-17
 
 ### Added

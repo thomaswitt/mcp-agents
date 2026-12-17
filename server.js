@@ -229,17 +229,12 @@ const CODEX_AUTH_FAILURE_MESSAGE =
 // died without cleanup and are swept at startup. Comfortably longer than the
 // hard timeout so a live long-running session is never touched.
 const STALE_CODEX_HOME_MAX_AGE_MS = 12 * 60 * 60 * 1_000;
-const DEFAULT_CLAUDE_MODEL = "claude-opus-5-5";
+const CLAUDE_ALLOW_MODELS_ENV = "MCP_AGENTS_CLAUDE_ALLOW_MODELS";
+const CLAUDE_DENY_MODELS_ENV = "MCP_AGENTS_CLAUDE_DENY_MODELS";
 const CLAUDE_FABLE_MODEL = "claude-fable-5-2";
-const CLAUDE_MODEL_PROPERTY = {
-  type: "string",
-  enum: [DEFAULT_CLAUDE_MODEL, CLAUDE_FABLE_MODEL],
-  default: DEFAULT_CLAUDE_MODEL,
-  description: "Defaults to Opus 5.5. Select Fable 5.2 explicitly to use it.",
-};
+// Default preference order. Keep credit-based Fable last.
+const CLAUDE_MODELS = ["claude-opus-5-5", "claude-sonnet-5-5", CLAUDE_FABLE_MODEL];
 const DEFAULT_CLAUDE_EFFORT = "xhigh";
-const CLAUDE_QUOTA_FALLBACK_MESSAGE =
-  "Claude: Fable credits exhausted; retrying with the default model";
 const CLAUDE_QUOTA_DEFAULT_ERROR =
   "Claude: this model requires usage credits";
 const CLAUDE_LOGIN_EXPIRED =
@@ -456,16 +451,16 @@ const CLI_BACKENDS = {
     command: "claude",
     toolName: "claude_code",
     description:
-      `Run Claude Code CLI with a prompt at ${DEFAULT_CLAUDE_EFFORT} effort. Fable uses Opus as its availability fallback. Exhausted Fable credits allow one retry on the account default when no model or tool work was reported. Startup hooks may rerun.`,
+      `Run Claude Code CLI with a prompt at ${DEFAULT_CLAUDE_EFFORT} effort. Quota retries require no reported model or tool work. Startup hooks may rerun.`,
     stdinPrompt: true,
-    buildArgs: ({ model }) => [
-      ...buildClaudeModelArgs(model),
+    buildArgs: (model, models) => [
+      ...buildClaudeModelArgs(model, models),
+      ...(models.settings ? ["--settings", JSON.stringify(models.settings)] : []),
       "--no-session-persistence",
       "-p",
       "--output-format",
       "json",
     ],
-    extraProperties: { model: CLAUDE_MODEL_PROPERTY },
     defaultTimeoutMs: DEFAULT_CLAUDE_TIMEOUT_MS,
   },
   gemini: {
@@ -476,7 +471,6 @@ const CLI_BACKENDS = {
     stdinPrompt: false,
     isolateCwd: true,
     buildArgs: (prompt) => ["--sandbox", "-p", prompt],
-    extraProperties: {},
   },
   codex: {
     passthrough: true,
@@ -642,13 +636,67 @@ function classifyClaudeResult(result, events = []) {
 }
 
 /**
- * @param {string} model Selected model, or "default" on a Fable quota retry.
+ * Expand family names against the same closed catalog used for tool calls.
+ * @param {string | undefined} value
+ * @param {string} source
+ * @returns {string[] | undefined}
+ */
+function parseClaudeModels(value, source) {
+  if (value === undefined) return undefined;
+  const entries = value.split(",").map((entry) => entry.trim().toLowerCase());
+  const matches = (entry, id) => entry === id || entry === id.split("-")[1];
+  if (entries.some((entry) => !CLAUDE_MODELS.some((id) => matches(entry, id)))) {
+    writeStderr(
+      `error: ${source} requires comma-separated Claude families (opus, sonnet, fable) ` +
+      `or exact IDs (${CLAUDE_MODELS.join(", ")})\n`,
+    );
+    process.exit(1);
+  }
+  return CLAUDE_MODELS.filter((id) => entries.some((entry) => matches(entry, id)));
+}
+
+/** Resolve once at startup for discovery, validation and every CLI attempt. */
+function resolveClaudeModels({ allow, deny }) {
+  const allowed = parseClaudeModels(
+    allow ?? process.env[CLAUDE_ALLOW_MODELS_ENV],
+    allow === undefined ? CLAUDE_ALLOW_MODELS_ENV : "--claude-allow-models",
+  );
+  const denied = parseClaudeModels(
+    deny ?? process.env[CLAUDE_DENY_MODELS_ENV],
+    deny === undefined ? CLAUDE_DENY_MODELS_ENV : "--claude-deny-models",
+  );
+  const ids = (allowed ?? CLAUDE_MODELS).filter((id) => !denied?.includes(id));
+  if (!ids.length) {
+    writeStderr("error: Claude model filters leave no permitted model\n");
+    process.exit(1);
+  }
+
+  // The account's "default" alias can resolve outside the filtered catalog.
+  const filtered = allowed !== undefined || denied !== undefined;
+  const fallback = ids.find((id) => id !== CLAUDE_FABLE_MODEL);
+  const retryName = filtered ? fallback : "the default model";
+  let description = `Defaults to ${ids[0]}.`;
+  if (ids.includes(CLAUDE_FABLE_MODEL) && fallback) {
+    description += ` Fable uses ${fallback} on overload and may retry once on ${retryName} when credits run out.`;
+  }
+  return {
+    property: { type: "string", enum: ids, default: ids[0], description },
+    settings: filtered ? { availableModels: ids } : undefined,
+    fallback,
+    quotaRetry: filtered ? fallback : "default",
+    quotaMessage: retryName && `Claude: Fable credits exhausted; retrying with ${retryName}`,
+  };
+}
+
+/**
+ * @param {string} model Selected model, or "default" on an unfiltered quota retry.
+ * @param {ReturnType<typeof resolveClaudeModels>} models
  * @returns {string[]} Model and effort arguments.
  */
-function buildClaudeModelArgs(model) {
+function buildClaudeModelArgs(model, models) {
   return [
     "--model", model,
-    ...(model === CLAUDE_FABLE_MODEL ? ["--fallback-model", DEFAULT_CLAUDE_MODEL] : []),
+    ...(model === CLAUDE_FABLE_MODEL && models.fallback ? ["--fallback-model", models.fallback] : []),
     "--effort", DEFAULT_CLAUDE_EFFORT,
   ];
 }
@@ -676,6 +724,12 @@ Options:
                                  [default: ${DEFAULT_HTTP_RUNTIME_IDLE_TIMEOUT_MS / 1_000}]
   --http-token-file <path>       Absolute bearer-token file path
                                  [default: XDG state under mcp-agents/http]
+  --claude-allow-models <list>   Allow only these Claude families (opus, sonnet,
+                                 fable) or full IDs, comma-separated
+                                 [default: ${CLAUDE_MODELS.join(", ")}]
+                                 [env: ${CLAUDE_ALLOW_MODELS_ENV}]
+  --claude-deny-models <list>    Block Claude families or full IDs, even if allowed
+                                 [env: ${CLAUDE_DENY_MODELS_ENV}]
   --model <model>                Codex model [default: ${DEFAULT_CODEX_MODEL}]
   --model_reasoning_effort <e>   Codex reasoning effort [default: ${DEFAULT_CODEX_MODEL_REASONING_EFFORT}]
   --sandbox_mode <mode>          Codex sandbox mode: read-only, workspace-write,
@@ -1026,12 +1080,12 @@ async function createHttpMcpHost({
 /**
  * Parse CLI flags from process.argv.
  * Handles commands, --help, --version, --provider, --transport, HTTP options,
- * --model, --model_reasoning_effort,
+ * --claude-allow-models, --claude-deny-models, --model, --model_reasoning_effort,
  * --sandbox_mode, --approval_policy, --codex-workspace-network,
  * --codex-mcp-servers, --goal,
  * --codex_idle_timeout, --codex_cancel_grace, --codex_status_interval, browser
  * provider settings, --timeout, and unknown flags.
- * @returns {{ command: "serve"|"http-auth-headers"|"http-rollout"|"http-rollout-status", provider: string, transport: "stdio"|"http", httpSupervisor: boolean, httpPort: number, httpRuntimeIdleTimeoutMs: number, httpTokenFile?: string, model?: string, modelReasoningEffort?: string, sandboxMode?: string, approvalPolicy?: string, codexWorkspaceNetworkAccess?: boolean, goal?: string, codexIdleTimeoutMs?: number, codexCancelGraceMs?: number, codexStatusIntervalMs?: number, codexStateRoot?: string, codexSessionRetentionDays?: number, codexMcpServers?: string, codexPlugins?: string, forwardHeaders?: string, browserLeaseCommand?: string, browserCommand?: string, browserIdleTimeoutMs?: number, browserViewport?: string, browserAppPort?: number, browserLogFile?: string, browserAllowedUrlPatterns?: string[], defaultTimeoutMs?: number }}
+ * @returns {{ command: "serve"|"http-auth-headers"|"http-rollout"|"http-rollout-status", provider: string, transport: "stdio"|"http", httpSupervisor: boolean, httpPort: number, httpRuntimeIdleTimeoutMs: number, httpTokenFile?: string, claudeModelFilters: { allow?: string, deny?: string }, model?: string, modelReasoningEffort?: string, sandboxMode?: string, approvalPolicy?: string, codexWorkspaceNetworkAccess?: boolean, goal?: string, codexIdleTimeoutMs?: number, codexCancelGraceMs?: number, codexStatusIntervalMs?: number, codexStateRoot?: string, codexSessionRetentionDays?: number, codexMcpServers?: string, codexPlugins?: string, forwardHeaders?: string, browserLeaseCommand?: string, browserCommand?: string, browserIdleTimeoutMs?: number, browserViewport?: string, browserAppPort?: number, browserLogFile?: string, browserAllowedUrlPatterns?: string[], defaultTimeoutMs?: number }}
  */
 function parseArgs() {
   const args = process.argv.slice(2);
@@ -1046,6 +1100,7 @@ function parseArgs() {
   let httpPort = DEFAULT_HTTP_PORT;
   let httpRuntimeIdleTimeoutMs = DEFAULT_HTTP_RUNTIME_IDLE_TIMEOUT_MS;
   let httpTokenFile;
+  const claudeModelFilters = {};
   let model;
   let modelReasoningEffort;
   let sandboxMode;
@@ -1075,6 +1130,20 @@ function parseArgs() {
     if (control && arg !== "--http-port" && arg !== "--help") {
       writeStderr(`error: ${command} accepts only --http-port\n`);
       process.exit(1);
+    }
+    const claudeFilter = /^--claude-(allow|deny)-models(?:=(.*))?$/u.exec(arg);
+    if (claudeFilter) {
+      const [, kind, inline] = claudeFilter;
+      if (claudeModelFilters[kind] !== undefined) {
+        writeStderr(`error: --claude-${kind}-models supplied more than once\n`);
+        process.exit(1);
+      }
+      if (inline === undefined && (!args[i + 1] || args[i + 1].startsWith("--"))) {
+        writeStderr(`error: ${arg} requires a value\n`);
+        process.exit(1);
+      }
+      claudeModelFilters[kind] = inline ?? args[++i];
+      continue;
     }
     if (arg.startsWith("--codex-workspace-network=")) {
       codexWorkspaceNetworkAccess = parseBooleanSetting(
@@ -1446,6 +1515,10 @@ function parseArgs() {
     process.exit(1);
   }
 
+  if (provider !== "claude" && Object.keys(claudeModelFilters).length) {
+    writeStderr("error: Claude model filters are only supported by --provider claude\n");
+    process.exit(1);
+  }
   if (provider !== "codex" && codexStateRoot !== undefined) {
     writeStderr(
       "error: --codex-state-root is only supported by --provider codex\n",
@@ -1510,6 +1583,7 @@ function parseArgs() {
     httpPort,
     httpRuntimeIdleTimeoutMs,
     httpTokenFile,
+    claudeModelFilters,
     model,
     modelReasoningEffort,
     sandboxMode,
@@ -2433,12 +2507,13 @@ function claudeReviewProxy() {
  * Pin the proxy origin above project settings. The token stays in the child
  * environment, never in the command line.
  * @param {string} model Claude model for this attempt.
+ * @param {ReturnType<typeof resolveClaudeModels>} models
  * @returns {{args: string[], env: Record<string, string>}}
  */
-function buildClaudeReviewInvocation(model) {
+function buildClaudeReviewInvocation(model, models) {
   const proxy = claudeReviewProxy();
   const env = { ...process.env, NO_COLOR: "1" };
-  const settings = { ...CLAUDE_REVIEW_SETTINGS };
+  const settings = { ...CLAUDE_REVIEW_SETTINGS, ...models.settings };
   if (proxy) {
     // Keep loopback traffic local even when a project sets an HTTP proxy.
     // Never put the parent process's proxy URLs (possibly with auth) in argv.
@@ -2450,7 +2525,7 @@ function buildClaudeReviewInvocation(model) {
     Object.assign(env, settings.env, { ANTHROPIC_AUTH_TOKEN: proxy.token });
   }
   const args = [
-    ...buildClaudeModelArgs(model),
+    ...buildClaudeModelArgs(model, models),
     "--no-session-persistence",
     "-p",
     "--input-format",
@@ -2474,13 +2549,12 @@ function buildClaudeReviewInvocation(model) {
   return { args, env };
 }
 
-function claudeJobTools(jobTimeoutMs) {
+function claudeJobTools(jobTimeoutMs, models) {
   return [
     {
       name: "claude-start",
       description:
         `Start a one-shot, read-only Claude review in the background. ` +
-        "Exhausted Fable credits trigger one retry on the account default. " +
         `The server-owned deadline is ${jobTimeoutMs}ms; poll claude-status ` +
         "until terminal, then call claude-result.",
       inputSchema: {
@@ -2497,7 +2571,7 @@ function claudeJobTools(jobTimeoutMs) {
             minLength: 1,
             description: "Absolute repository working directory Claude may inspect.",
           },
-          model: CLAUDE_MODEL_PROPERTY,
+          model: models.property,
         },
         required: ["prompt", "cwd"],
       },
@@ -2577,6 +2651,7 @@ function claudeJobTools(jobTimeoutMs) {
 
 function createClaudeJobRuntime({
   command,
+  models,
   hardTimeoutMs,
   activeChildren,
   onChildSettled,
@@ -2865,7 +2940,7 @@ function createClaudeJobRuntime({
     job.stdoutBuffer = Buffer.alloc(0);
     let child;
     try {
-      const { args, env } = buildClaudeReviewInvocation(job.model);
+      const { args, env } = buildClaudeReviewInvocation(job.model, models);
       child = spawn(command, args, {
         cwd: job.cwd,
         detached: true,
@@ -2963,12 +3038,12 @@ function createClaudeJobRuntime({
           transitionTerminal(job, "failed", "Claude: timed out before retry");
           return;
         }
-        if (job.model !== CLAUDE_FABLE_MODEL) {
+        if (job.model !== CLAUDE_FABLE_MODEL || !models.quotaRetry) {
           transitionTerminal(job, "failed", CLAUDE_QUOTA_DEFAULT_ERROR);
           return;
         }
-        job.model = "default";
-        setStatus(job, "running", CLAUDE_QUOTA_FALLBACK_MESSAGE);
+        job.model = models.quotaRetry;
+        setStatus(job, "running", models.quotaMessage);
         spawnAttempt(job);
         return;
       }
@@ -3029,7 +3104,7 @@ function createClaudeJobRuntime({
       settleAttempt(spawnFailed);
     });
   };
-  const createJob = (prompt, cwd, model = DEFAULT_CLAUDE_MODEL) => {
+  const createJob = (prompt, cwd, model = models.property.default) => {
     const now = Date.now();
     const job = {
       jobId: randomUUID(),
@@ -3237,7 +3312,7 @@ function createClaudeJobRuntime({
   });
 
   return {
-    tools: claudeJobTools(resolvedHardTimeoutMs),
+    tools: claudeJobTools(resolvedHardTimeoutMs, models),
     handles(toolName) {
       return CLAUDE_JOB_TOOL_NAMES.includes(toolName);
     },
@@ -11958,6 +12033,7 @@ async function main() {
     httpPort,
     httpRuntimeIdleTimeoutMs,
     httpTokenFile,
+    claudeModelFilters,
     model,
     modelReasoningEffort,
     sandboxMode,
@@ -12171,9 +12247,11 @@ async function main() {
     defaultTimeoutMs ?? backend.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS;
   const claudeJobTimeout =
     defaultTimeoutMs ?? DEFAULT_CLAUDE_JOB_TIMEOUT_MS;
+  const claudeModels = providerName === "claude" ? resolveClaudeModels(claudeModelFilters) : undefined;
   if (providerName === "claude") {
     claudeJobs = createClaudeJobRuntime({
       command: backend.command,
+      models: claudeModels,
       hardTimeoutMs: claudeJobTimeout,
       activeChildren,
       onChildSettled: maybeFinalizeShutdown,
@@ -12222,7 +12300,7 @@ async function main() {
         description: `Omit to use the ${effectiveTimeout}ms default. Override only for an explicit deadline. Use claude-start for long reviews.`,
       } : { description: `Optional timeout override (default ${effectiveTimeout}ms)` }),
     },
-    ...backend.extraProperties,
+    ...(claudeModels ? { model: claudeModels.property } : {}),
   };
 
   const buildBlockingProviderServer = (era) => {
@@ -12268,11 +12346,11 @@ async function main() {
       };
     }
 
-    if (providerName === "claude" &&
+    if (claudeModels &&
         (params.name === backend.toolName || params.name === "claude-start") &&
         Object.hasOwn(params.arguments ?? {}, "model") &&
-        !CLAUDE_MODEL_PROPERTY.enum.includes(params.arguments.model)) {
-      const problem = `must be one of: ${CLAUDE_MODEL_PROPERTY.enum.join(", ")}`;
+        !claudeModels.property.enum.includes(params.arguments.model)) {
+      const problem = `must be one of: ${claudeModels.property.enum.join(", ")}`;
       return {
         isError: true,
         content: [{ type: "text", text: `Claude model ${problem}` }],
@@ -12307,14 +12385,7 @@ async function main() {
       params.arguments && typeof params.arguments === "object"
         ? params.arguments
         : {};
-    const allowedArgKeys = new Set([
-      "prompt",
-      "timeout_ms",
-      ...Object.keys(backend.extraProperties),
-    ]);
-    const ignoredArgKeys = Object.keys(rawArgs).filter(
-      (key) => !allowedArgKeys.has(key),
-    );
+    const ignoredArgKeys = Object.keys(rawArgs).filter((key) => !Object.hasOwn(properties, key));
     if (ignoredArgKeys.length > 0) {
       logErr(
         `[mcp-agents] tools/call: ignoring unsupported args: ${ignoredArgKeys.join(", ")}`,
@@ -12341,10 +12412,7 @@ async function main() {
       };
     }
 
-    const extraOpts = {};
-    for (const key of Object.keys(backend.extraProperties)) {
-      extraOpts[key] = rawArgs[key] ?? backend.extraProperties[key].default;
-    }
+    let selectedModel = rawArgs.model ?? claudeModels?.property.default;
 
     let isolatedWorkdir;
     let reapCliAttempt = () => {};
@@ -12420,9 +12488,9 @@ async function main() {
       while (true) {
         checkRequest();
         const remainingMs = checkDeadline();
-        const cliArgs = backend.stdinPrompt
-          ? backend.buildArgs(extraOpts)
-          : backend.buildArgs(prompt, extraOpts);
+        const cliArgs = claudeModels
+          ? backend.buildArgs(selectedModel, claudeModels)
+          : backend.buildArgs(prompt);
         attempts += 1;
         let result;
         let normalized;
@@ -12445,14 +12513,14 @@ async function main() {
         if (normalized.quotaExhausted) {
           reapCliAttempt();
           checkDeadline();
-          const usingFable = extraOpts.model === CLAUDE_FABLE_MODEL;
-          if (!usingFable || !priorAttemptsWithoutWork || !normalized.noModelWork) {
-            const message = usingFable ? CLAUDE_QUOTA_UNSAFE_ERROR : CLAUDE_QUOTA_DEFAULT_ERROR;
+          const canRetry = selectedModel === CLAUDE_FABLE_MODEL && claudeModels.quotaRetry;
+          if (!canRetry || !priorAttemptsWithoutWork || !normalized.noModelWork) {
+            const message = canRetry ? CLAUDE_QUOTA_UNSAFE_ERROR : CLAUDE_QUOTA_DEFAULT_ERROR;
             logErr(`[mcp-agents] ${message}`);
             return { content: [{ type: "text", text: message }], isError: true };
           }
-          extraOpts.model = "default";
-          logErr(`[mcp-agents] ${CLAUDE_QUOTA_FALLBACK_MESSAGE}`);
+          selectedModel = claudeModels.quotaRetry;
+          logErr(`[mcp-agents] ${claudeModels.quotaMessage}`);
           continue;
         }
 

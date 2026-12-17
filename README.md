@@ -149,6 +149,8 @@ Ask Codex for an independent Claude review, for example:
 For substantial reviews, Codex should use `claude-start` →
 `claude-status` → `claude-result`. For short requests, call `claude_code` with
 just the prompt. Omit `timeout_ms` to use the 900-second default.
+To [restrict Claude models](#restricting-claude-models), add a filter to
+`args`, for example `["--provider", "claude", "--claude-deny-models", "fable"]`.
 
 This quickstart uses the default client-managed stdio transport. The optional
 [shared HTTP mode](#shared-http-daemon) avoids one bridge process per client.
@@ -487,7 +489,7 @@ on the thread's model requests.
 | Provider | Best for | Under the hood | State model |
 | --- | --- | --- | --- |
 | `codex` | Implementation, reviews, steering, goals, and resumable sessions | Wrapper-owned MCP adapter over `codex app-server --stdio` | Durable threads and native goals |
-| `claude` | One-shot help and independent read-only reviews | Claude Code CLI at `xhigh` effort, with Opus 5.5 by default and optional Fable 5.2 | Blocking calls and connection-local review jobs |
+| `claude` | One-shot help and independent read-only reviews | Claude Code CLI at `xhigh` effort, with Opus 5.5 by default and optional Sonnet 5.5 or Fable 5.2 | Blocking calls and connection-local review jobs |
 
 ### Also supported
 
@@ -1273,6 +1275,45 @@ deadline. An explicit value replaces the server default. If that limit
 expires, the error reports the timeout in milliseconds. The MCP client can
 still end the request earlier.
 
+#### Restricting Claude models
+
+Set a filter when starting the Claude server over stdio or HTTP. This
+example blocks the Fable family.
+
+```bash
+mcp-agents --provider claude --claude-deny-models fable
+```
+
+This example allows only Opus and Sonnet, even if the bridge adds more
+families later.
+
+```bash
+mcp-agents --provider claude --claude-allow-models opus,sonnet
+```
+
+Both flags accept comma-separated family names or exact IDs from the table.
+The first permitted model in table order is the default for both tools.
+
+| Family | Tool argument `model` |
+| --- | --- |
+| `opus` | `claude-opus-5-5` |
+| `sonnet` | `claude-sonnet-5-5` |
+| `fable` | `claude-fable-5-2` |
+
+[Sonnet 5.5 requires Claude Code v2.1.284 or later](https://code.claude.com/docs/en/model-config#model-aliases).
+Each flag overrides its matching environment variable,
+`MCP_AGENTS_CLAUDE_ALLOW_MODELS` or `MCP_AGENTS_CLAUDE_DENY_MODELS`. Denials
+win over allowances. The server refuses to start if a name is unknown, an
+entry is empty or the filters exclude every model. Omit both filters to
+offer the whole table.
+
+`claude_code` and `claude-start` advertise only permitted IDs and reject other
+IDs before launching a request. The bridge applies the same filters to its
+fallbacks and passes the permitted IDs to Claude Code as `availableModels`.
+Claude Code can merge settings from other sources. For account-wide controls
+and restrictions on internal model use, see
+[Claude Code model configuration](https://code.claude.com/docs/en/model-config#restrict-model-selection).
+
 #### Using a Claude proxy for background reviews
 
 If you already use a gateway with Claude Code, `claude-start` can reuse the
@@ -1322,16 +1363,18 @@ one hour, pages results at 32,768 Unicode code points, and rejects a final
 result over 10 MiB. Background reviews have a bridge-owned two-hour deadline;
 operators can replace it with `--timeout <seconds>` at server startup.
 
-`claude_code` and `claude-start` default to Opus 5.5 (`claude-opus-5-5`) at
-`xhigh` effort. To use Fable 5.2 for one call, pass `"model": "claude-fable-5-2"`.
-Fable uses Opus 5.5 as its native fallback on overload or unavailability.
+`claude_code` and `claude-start` use `xhigh` effort. To select a model for one
+call, pass its exact ID, for example `"model": "claude-sonnet-5-5"`.
 
+Without filters, Fable falls back to Opus 5.5 on overload or unavailability.
 If Fable returns `model_requires_usage_credits`, the bridge can retry once with
 `--model default`, which Claude resolves using the account's current default.
+With filters, both fallback paths use an explicit permitted ID, preferring
+Opus and then Sonnet. If only Fable is allowed, the bridge skips both.
 Blocking calls use the replay guard below. Background reviews keep their prompt,
 working directory, job ID, and deadline. The quota switch and one empty-result
 retry allow at most three CLI attempts within the original timeout. After a
-quota switch, any empty-result retry also uses the account default.
+quota switch, any empty-result retry stays on the retry model.
 
 Background reviews run as leaf reviewers. They keep project instructions and
 repository context but disable
@@ -1349,7 +1392,7 @@ are exposed.
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `prompt` | `string` | yes | Prompt sent to Claude Code |
-| `model` | `string` | no | `claude-opus-5-5` (default) or `claude-fable-5-2` |
+| `model` | `string` | no | One of the [permitted model IDs](#restricting-claude-models), defaulting to Opus 5.5 when permitted |
 | `timeout_ms` | `integer` | no | Timeout in milliseconds; default 900,000 / 15 minutes |
 
 Additional `tools/call` arguments such as `effort` or `config` are
