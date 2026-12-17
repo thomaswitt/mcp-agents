@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.50.0] - 2026-12-17
+
+### Added
+
+- The Codex HTTP daemon on POSIX can keep its listener running across
+  package upgrades with `--http-supervisor`. Use `http-rollout` to switch
+  new checkouts after a readiness check and `http-rollout-status` to see
+  how many checkouts still have work on older versions.
+
 ## [0.41.0] - 2026-12-17
 
 ### Added
