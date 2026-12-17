@@ -96,7 +96,17 @@ Maintain `CHANGELOG.md` following [Keep a Changelog](https://keepachangelog.com/
 7. Verify the worktree is clean and the tag points at `HEAD`, then rerun
    `SKIP_INTEGRATION=1 ./test.sh` on that exact release commit
 8. Push: `git push --follow-tags` (only allowed manually)
-9. Publish: `npm publish` (only allowed manually)
+9. Publish a GitHub Release for every new version. The manual tag push
+   triggers `.github/workflows/release.yml`. It uses the existing tag as
+   the title and the matching dated section of the tagged `CHANGELOG.md`
+   as the notes. Leave existing releases intact.
+10. Verify the published release with `gh release view v0.x.y --json tagName,name,isDraft,isPrerelease,body,url`.
+    If the tag is still local, report that publication awaits the manual
+    push. If the workflow fails, check the remote tag against the release
+    commit, then use `gh release create v0.x.y --verify-tag --title v0.x.y --notes-file release-notes.md`
+    with the same notes and verify again. Include the release URL in the
+    handoff once published.
+11. Publish to npm: `npm publish` (only allowed manually)
 
 ## Style
 

@@ -1,0 +1,52 @@
+name: GitHub Release
+
+"on":
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: github.event.created
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish the tagged changelog entry
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          if gh release view "$tag" --json url --jq .url; then
+            exit 0
+          fi
+
+          read_tagged_file() {
+            gh api "repos/$GH_REPO/contents/$1?ref=$tag" -H 'Accept: application/vnd.github.raw+json'
+          }
+          version=$(read_tagged_file package.json | jq -er .version)
+          if [[ "v$version" != "$tag" ]]; then
+            echo "::error::Tag $tag does not match package version $version"
+            exit 1
+          fi
+
+          read_tagged_file CHANGELOG.md | awk -v version="$version" '
+            /^## / {
+              selected = ($2 == "[" version "]")
+              if (selected) { entries++; date = $4 }
+              next
+            }
+            selected && (body || NF) {
+              if (!body) print "*" date "*\n"
+              print
+              body = 1
+            }
+            END { if (entries != 1 || !date || !body) exit 1 }
+          ' > release-notes.md
+
+          gh release create "$tag" --verify-tag --title "$tag" --notes-file release-notes.md
+          gh release view "$tag" --json url --jq .url
