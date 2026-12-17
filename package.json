@@ -11,6 +11,7 @@
   },
   "files": [
     "server.js",
+    "http-supervisor.js",
     "scripts/bench-mcp-startup.mjs",
     "package.json"
   ],

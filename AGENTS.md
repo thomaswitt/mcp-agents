@@ -70,6 +70,13 @@ NEVER write to stdout in server mode — it's the MCP JSON-RPC transport. Use `l
 - Cancellation maps to `turn/interrupt` and remains best-effort: settling a request is not proof a write-capable turn stopped. A cancel never discards the answer to a dispatched mutation (`thread/start`, goal set/clear, `turn/start`, `review/start`, `turn/steer`): the request keeps waiting under its mutation deadline while its provisional row reads `canceling`. A `turn/start`/`review/start` answer registers a turn that starts `canceling` and is interrupted at once (unless Codex already reported it finished); an error answer is definitive and releases the thread and lease; no answer is the ordinary unanswered-mutation fault (generation terminated, `outcome_unknown`, never replayed). A request canceled before dispatch rejects at once. Other per-request faults must not tear down sibling turns. Client EOF cancels connection-local jobs/open turns and boundedly reaps the App Server group, while durable sessions remain resumable
 - App Server frames are capped at 10 MiB, so never request a payload that grows with history: `thread/resume` and `thread/fork` send `excludeTurns: true`, and `codex-thread-read` pages through `thread/turns/list`. Codex lists no paginated history for a thread it has not loaded, so a read loads an idle paginated thread under its lease and a provisional row, then releases it; legacy threads are listed in place, and archived paginated ones cannot be loaded. An over-cap frame is scanned in constant memory for its routing fields and fails only the request or turn it belongs to (an over-cap approval is refused and its turn interrupted, as Codex aborts it); the answer to a dispatched mutation, or a frame that cannot be attributed, still restarts the generation. The wrapper opts out of the uncapped `turn/diff/updated`, which it never reads
 
+The opt-in POSIX Codex HTTP supervisor in `http-supervisor.js` owns the
+loopback port. Its private control socket is the only way to select an
+installed package. Keep HTTP authentication, origin and canonical project
+validation before routing. One worker owns each canonical checkout until
+it confirms release, including outstanding job results and native work.
+Never retry a proxied request or move work on a timer alone.
+
 ## Testing
 
 `test.sh` uses bash helpers that pipe JSON-RPC to the server over stdio. CLI flag tests (`test_cli_flag`, `test_cli_error`) run first, then protocol tests. All tests use `timeout`/`gtimeout` to cap execution since the keepAlive timer prevents natural exit.

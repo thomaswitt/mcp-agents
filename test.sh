@@ -315,6 +315,9 @@ test_http_daemon_case() {
 
   tmpdir=$(mktemp -d)
   output_file="$tmpdir/output.txt"
+  if [ "$scenario" = "supervised-body" ]; then
+    write_codex_app_server_stub "$tmpdir"
+  fi
   set +e
   "$TIMEOUT_CMD" 20 node --input-type=module - \
     "$scenario" "$tmpdir" >"$output_file" 2>&1 <<'EOF'
@@ -331,6 +334,7 @@ import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/cli
 
 const scenario = process.argv[2];
 const tmpdir = process.argv[3];
+const supervised = scenario === "supervised-body";
 const tokenFile = `${tmpdir}/bearer-token`;
 const projectRoot = process.cwd();
 if (scenario === "shutdown" || scenario === "disconnect") {
@@ -353,7 +357,7 @@ const port = await new Promise((resolve, reject) => {
 
 const child = spawn(process.execPath, [
   "server.js",
-  "--provider", "gemini",
+  ...(supervised ? ["--provider", "codex", "--http-supervisor"] : ["--provider", "gemini"]),
   "--transport", "http",
   "--http-port", String(port),
   "--http-token-file", tokenFile,
@@ -364,6 +368,7 @@ const child = spawn(process.execPath, [
   env: {
     ...process.env,
     PATH: `${tmpdir}:${process.env.PATH}`,
+    ...(supervised ? { XDG_STATE_HOME: `${tmpdir}/state`, CODEX_HOME: `${tmpdir}/home` } : {}),
     MCP_STUB_PROVIDER_PID: `${tmpdir}/provider.pid`,
   },
 });
@@ -509,7 +514,11 @@ try {
     } catch (error) {
       if (error?.code !== "ESRCH") throw error;
     }
-  } else if (scenario === "oversized-body") {
+  } else if (scenario === "oversized-body" || supervised) {
+    const headers = {
+      Authorization: authorization,
+      ...(supervised ? { "X-Mcp-Agents-Project-Root": projectRoot } : {}),
+    };
     // One authenticated POST must not be able to grow the daemon without
     // bound, whether the body declares its size or streams it chunked.
     const postOversized = (chunked) => new Promise((resolve, reject) => {
@@ -521,7 +530,7 @@ try {
         path: "/mcp",
         method: "POST",
         headers: {
-          Authorization: authorization,
+          ...headers,
           "Content-Type": "application/json",
           Accept: "application/json, text/event-stream",
           ...(chunked ? {} : { "Content-Length": String(size) }),
@@ -566,7 +575,7 @@ try {
     );
     const transport = new StreamableHTTPClientTransport(
       new URL(`http://127.0.0.1:${port}/mcp`),
-      { requestInit: { headers: { Authorization: authorization } } },
+      { requestInit: { headers } },
     );
     await client.connect(transport);
     try {
@@ -954,6 +963,8 @@ test_cli_flag "--help shows provider timeout defaults" "--help" "claude 900, bro
 test_cli_flag "--help shows additive stdio and HTTP transports" "--help" "--transport <stdio|http>"
 test_cli_flag "--help shows the HTTP runtime idle timeout" "--help" "--http-runtime-idle-timeout"
 test_cli_flag "--help shows the HTTP auth helper" "--help" "http-auth-headers"
+test_cli_flag "--help shows the HTTP supervisor" "--help" "--http-supervisor"
+test_cli_flag "--help shows rollout status" "--help" "http-rollout-status"
 test_cli_flag "-h prints usage"             "-h"        "Usage:"
 test_cli_flag "--version prints version"    "--version"  "mcp-agents v"
 test_cli_flag "-v prints version"           "-v"        "mcp-agents v"
@@ -1079,6 +1090,13 @@ test_cli_error "--transport rejects unknown values"        "--transport pipe"   
 test_cli_error "--http-port without value"                 "--http-port"                "requires a value"
 test_cli_error "--http-port rejects zero"                  "--http-port 0"              "integer from 1 to 65535"
 test_cli_error "--http-port rejects values above 65535"    "--http-port 65536"          "integer from 1 to 65535"
+test_cli_error "HTTP supervisor refuses stdio" "--http-supervisor" "requires --provider codex --transport http"
+test_cli_error "HTTP supervisor refuses other providers" \
+  "--provider claude --transport http --http-supervisor" "requires --provider codex --transport http"
+test_cli_error "Rollout control refuses server options" \
+  "http-rollout --provider codex" "accepts only --http-port"
+test_cli_error "Rollout status refuses invalid ports" \
+  "http-rollout-status --http-port 0" "integer from 1 to 65535"
 test_cli_error "--http-runtime-idle-timeout without value" "--http-runtime-idle-timeout" "requires a value"
 test_cli_error "--http-runtime-idle-timeout rejects negative values" \
   "--http-runtime-idle-timeout -1" "non-negative number"
@@ -3009,6 +3027,7 @@ const linkInfo = (path) => {
 };
 fs.appendFileSync(spawnFile, `${JSON.stringify({
   pid: process.pid,
+  ppid: process.ppid,
   ordinal: spawnOrdinal,
   argv: process.argv.slice(2),
   codexHome: process.env.CODEX_HOME,
@@ -5782,9 +5801,12 @@ test_codex_http_case() {
   MCP_AGENTS_TEST_HTTP_DIR="$tmpdir" \
     "$TIMEOUT_CMD" 20 node --input-type=module - \
       "$scenario" "$(pwd)" >"$output_file" 2>&1 <<'EOF'
-import { appendFileSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import assert from "node:assert/strict";
+import {
+  appendFileSync, copyFileSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync,
+} from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { parse as parseToml } from "smol-toml";
 
@@ -5808,7 +5830,16 @@ if (scenario === "forward-headers") {
     'http_headers = { X-Example-Fixed = "fixed" }',
   ].join("\n"));
 }
-const tokenFile = `${testDir}/bearer-token`;
+const rollout = scenario === "rollout";
+const tokenFile = rollout
+  ? `${testDir}/state/mcp-agents/http/bearer-token`
+  : `${testDir}/bearer-token`;
+const env = {
+  ...process.env,
+  PATH: `${testDir}:${process.env.PATH}`,
+  CODEX_HOME: `${testDir}/real-codex-home`,
+  XDG_STATE_HOME: `${testDir}/state`,
+};
 const port = await new Promise((resolve, reject) => {
   const probe = createServer();
   probe.once("error", reject);
@@ -5823,10 +5854,10 @@ const child = spawn(process.execPath, [
   "--provider", "codex",
   "--transport", "http",
   "--http-port", String(port),
-  "--http-token-file", tokenFile,
-  "--http-runtime-idle-timeout", scenario === "pool" ? "10" : "0.15",
+  ...(rollout ? ["--http-supervisor"] : ["--http-token-file", tokenFile]),
+  "--http-runtime-idle-timeout", rollout ? "0" : scenario === "pool" ? "10" : "0.15",
   "--codex-state-root", `${testDir}/state/mcp-agents/codex`,
-  ...(scenario === "foreground-question" ? ["--approval_policy", "on-request"] : []),
+  ...(scenario === "foreground-question" || rollout ? ["--approval_policy", "on-request"] : []),
   ...(scenario.startsWith("forward-headers")
     ? ["--forward-headers", "X-Example-*,x-trace-id"] : []),
 ], {
@@ -5834,16 +5865,13 @@ const child = spawn(process.execPath, [
   detached: true,
   stdio: ["pipe", "pipe", "pipe"],
   env: {
-    ...process.env,
-    PATH: `${testDir}:${process.env.PATH}`,
-    CODEX_HOME: `${testDir}/real-codex-home`,
-    XDG_STATE_HOME: `${testDir}/state`,
+    ...env,
     MCP_STUB_APP_CAPTURE_DIR: testDir,
     MCP_STUB_APP_MODE: ["active", "active-request", "shutdown-active"].includes(scenario)
       ? "park"
       : scenario === "post-terminal-grace" ? "delayed"
       : scenario === "uncertain-eviction" ? "die-first"
-      : scenario === "foreground-question" ? "question" : "normal",
+      : scenario === "foreground-question" || rollout ? "question" : "normal",
     MCP_STUB_APP_WORKSPACE: `${testDir}/project-a`,
     MCP_STUB_CODEX_VERSION: "codex-cli 0.177.1",
   },
@@ -5874,9 +5902,9 @@ const ready = new Promise((resolve, reject) => {
   });
 });
 
-const rawRequest = (projectRoot) => new Promise((resolve, reject) => {
+const rawRequest = (projectRoot, token) => new Promise((resolve, reject) => {
   const headers = {
-    Authorization: `Bearer ${readFileSync(tokenFile, "utf8").trim()}`,
+    Authorization: `Bearer ${token ?? readFileSync(tokenFile, "utf8").trim()}`,
     "Content-Type": "application/json",
   };
   if (projectRoot !== undefined) {
@@ -5900,7 +5928,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const waitFor = async (predicate, timeoutMs = 3_000) => {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (predicate()) return true;
+    if (await predicate()) return true;
     await sleep(20);
   }
   return false;
@@ -5984,9 +6012,143 @@ const stop = async () => {
   try { process.kill(-child.pid, "SIGKILL"); } catch {}
 };
 
+const control = (command, dir = serverDir, expectedError) => {
+  const { status, error, stdout, stderr } = spawnSync(process.execPath, [
+    `${dir}/server.js`, command, "--http-port", String(port),
+  ], {
+    env,
+    encoding: "utf8",
+    timeout: 5_000,
+  });
+  if (error) throw error;
+  if (expectedError) {
+    assert.ok(status > 0, `expected ${command} to fail: ${stdout} ${stderr}`);
+    assert.match(stderr, expectedError);
+    assert.equal(stdout, "");
+    return;
+  }
+  assert.equal(status, 0, stderr);
+  return JSON.parse(stdout);
+};
+
 try {
   await ready;
-  if (scenario === "roots") {
+  if (rollout) {
+    const pkg = JSON.parse(readFileSync(`${serverDir}/package.json`, "utf8"));
+    const install = (version, fault) => {
+      const dir = `${testDir}/package-${version}`;
+      mkdirSync(dir);
+      symlinkSync(`${serverDir}/node_modules`, `${dir}/node_modules`, "dir");
+      writeFileSync(`${dir}/package.json`, JSON.stringify({ ...pkg, version }));
+      copyFileSync(`${serverDir}/http-supervisor.js`, `${dir}/http-supervisor.js`);
+      copyFileSync(`${serverDir}/server.js`, `${dir}/server.js`);
+      if (fault) {
+        const source = readFileSync(`${dir}/server.js`, "utf8");
+        const broken = {
+          exit: source.replace("\n", "\nif (process.send) process.exit(77);\n"),
+          handshake: source.replace('{ name: "mcp-agents", version: VERSION }',
+            '{ name: "mcp-agents", version: "0.0.0" }'),
+          incompatible: source.replace(/MINIMUM_CODEX_VERSION = "[^"]+"/, 'MINIMUM_CODEX_VERSION = "999.0.0"'),
+        }[fault];
+        assert.ok(broken !== source, "could not inject the worker failure");
+        writeFileSync(`${dir}/server.js`, broken);
+      }
+      return dir;
+    };
+    const status = () => control("http-rollout-status");
+    const a = `${testDir}/project-a`;
+    const b = `${testDir}/project-b`;
+    assert.equal(status().version, pkg.version);
+    assert.equal(await rawRequest(b, "wrong-token"), 401);
+    assert.equal(await rawRequest("relative"), 400);
+    mkdirSync(`${testDir}/project-λ`);
+    symlinkSync(`${testDir}/project-λ`, `${testDir}/ascii-link`, "dir");
+    assert.equal(await rawRequest(`${testDir}/ascii-link`), 400);
+
+    // A native question keeps the job active until we explicitly release it.
+    const starter = await openClient(a);
+    const started = await starter.callTool({ name: "codex-start", arguments: initialArgs(a) });
+    const jobId = started.structuredContent?.jobId;
+    assert.ok(jobId, JSON.stringify(started));
+    await starter.close();
+    const next = "99.1.0";
+    const target = install(next);
+    const switched = control("http-rollout", target);
+    assert.equal(switched.version, next);
+    assert.equal(switched.draining.length, 1);
+    assert.equal(switched.draining[0].version, pkg.version);
+    assert.equal(switched.draining[0].projects, 1);
+
+    const observer = await openClient(`${testDir}/project-link`, "legacy");
+    assert.equal(observer.getServerVersion().version, pkg.version);
+    const question = await observer.callTool({ name: "codex-interactions", arguments: { jobId } });
+    const interactionId = question.structuredContent?.interactions?.[0]?.interactionId;
+    assert.ok(interactionId, JSON.stringify(question));
+    const other = await openClient(b, "modern", { elicit: true });
+    assert.equal(other.getServerVersion().version, next);
+    assertToolText(await other.callTool({ name: "codex", arguments: initialArgs(b) }), "INTERACTION_OK");
+    // Reissuing the same rollout must keep B's idle App Server alive.
+    assert.deepEqual(control("http-rollout", target), switched);
+    const resolved = await observer.callTool({
+      name: "codex-interaction-resolve",
+      arguments: { interactionId, answers: [{ questionId: "choice", answers: ["Ship"] }] },
+    });
+    assert.ok(resolved.structuredContent?.resolved, JSON.stringify(resolved));
+    assert.ok(await waitFor(async () => {
+      const reply = await observer.callTool({
+        name: "codex-status", arguments: { jobId, cursor: 0, wait_ms: 0 },
+      });
+      return reply.structuredContent?.state === "completed";
+    }), "old job never completed");
+    await observer.close();
+
+    // A failed update must preserve both the current worker and the unread result.
+    for (const [version, fault] of [["99.2.0", "exit"], ["99.3.0", "handshake"], ["99.4.0", "incompatible"]]) {
+      control("http-rollout", install(version, fault), /readiness/i);
+      assert.deepEqual(status(), switched);
+    }
+    assertToolText(await other.callTool({ name: "ping", arguments: {} }), "pong");
+    await other.close();
+    // Lose the default worker. Even after A's result is read and becomes
+    // evictable, A must keep serving requests until a replacement is ready.
+    const spawns = readJsonl(`${testDir}/app-spawns.jsonl`);
+    assert.equal(spawns.length, 2);
+    assert.notEqual(spawns[1].ppid, child.pid);
+    process.kill(spawns[1].ppid, "SIGTERM");
+    assert.ok(await waitFor(() => stderr.includes("HTTP worker exited unexpectedly (" + next + ")")));
+    assert.throws(() => process.kill(spawns[1].pid, 0), { code: "ESRCH" });
+    control("http-rollout-status", serverDir, /No ready worker.*still serves 1 project/);
+    const reader = await openClient(a, "legacy");
+    assert.equal(reader.getServerVersion().version, pkg.version);
+    const read = await reader.callTool({ name: "codex-result", arguments: { jobId, offset: 0 } });
+    assertToolText(read, "INTERACTION_OK");
+    assert.equal(read.structuredContent.done, true);
+    await reader.close();
+    await sleep(900);
+    const survivor = await openClient(a);
+    assert.equal(survivor.getServerVersion().version, pkg.version);
+    await survivor.close();
+    assert.equal(control("http-rollout", target).version, next);
+    assert.ok(await waitFor(() => status().draining.length === 0, 5_000), "old worker failed to drain");
+    const reconnected = await openClient(a, "modern", { elicit: true });
+    assert.equal(reconnected.getServerVersion().version, next);
+    assertToolText(await reconnected.callTool({ name: "codex", arguments: initialArgs(a) }), "INTERACTION_OK");
+    await reconnected.close();
+    const calls = readJsonl(`${testDir}/app-stdin.jsonl`);
+    assert.equal(calls.filter(({ method }) => method === "turn/start").length, 3);
+    assert.equal(calls.filter(({ method }) => method === "turn/interrupt").length, 0);
+    const current = readJsonl(`${testDir}/app-spawns.jsonl`)[2];
+    assert.throws(() => process.kill(spawns[0].pid, 0), { code: "ESRCH" });
+    process.kill(current.pid, 0);
+
+    // Signal only the supervisor. It must take its workers and App Servers with it.
+    child.kill("SIGTERM");
+    assert.ok(await waitFor(() => child.exitCode !== null), stderr);
+    assert.ok([0, 143].includes(child.exitCode), stderr);
+    assert.throws(() => process.kill(current.pid, 0), { code: "ESRCH" });
+    control("http-rollout-status", serverDir, /cannot reach the HTTP supervisor/i);
+  } else if (scenario === "roots") {
+    if (process.platform !== "win32") control("http-rollout", serverDir, /cannot reach the HTTP supervisor/i);
     const cases = [
       [undefined, "missing"],
       ["relative", "relative"],
@@ -8607,6 +8769,12 @@ test_codex_http_case "Codex HTTP retains runtimes while foreground requests are 
   "active-request"
 test_codex_http_case "Codex HTTP shutdown drains an active request and child" \
   "shutdown-active"
+if [ "$(node -p 'process.platform')" != "win32" ]; then
+  test_http_daemon_case "Supervised HTTP rejects oversized declared and chunked bodies" \
+    "supervised-body"
+  test_codex_http_case "Codex HTTP rolls live projects across package upgrades without replay" \
+    "rollout"
+fi
 
 test_codex_app_case "Codex discovery is wrapper-owned and never forwarded" \
   "schema" \

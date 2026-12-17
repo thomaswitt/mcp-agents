@@ -662,12 +662,15 @@ function printHelp() {
 
 Usage: mcp-agents [options]
        mcp-agents http-auth-headers [--http-token-file <path>]
+       mcp-agents http-rollout [--http-port <port>]
+       mcp-agents http-rollout-status [--http-port <port>]
 
 Options:
   --provider <name>              CLI backend to use (${providers}) [default: codex]
                                  Codex requires Codex CLI >= ${MINIMUM_CODEX_VERSION}
   --transport <stdio|http>       MCP transport [default: stdio]
   --http-port <port>             Loopback HTTP port [default: ${DEFAULT_HTTP_PORT}]
+  --http-supervisor              Enable rolling updates (Codex HTTP, POSIX only)
   --http-runtime-idle-timeout <secs>
                                  Reap an inactive project runtime; 0 disables
                                  [default: ${DEFAULT_HTTP_RUNTIME_IDLE_TIMEOUT_MS / 1_000}]
@@ -914,6 +917,8 @@ function writeHttpStatus(res, statusCode, message, extraHeaders = {}) {
 async function createHttpMcpHost({
   factory,
   port,
+  socketPath,
+  forward,
   tokenFile,
   providerName,
   validateRequest,
@@ -921,12 +926,12 @@ async function createHttpMcpHost({
   const token = ensureHttpBearerToken(tokenFile);
   const validateHost = localhostHostValidation();
   const validateOrigin = localhostOriginValidation();
-  const handler = createMcpHandler(factory, {
+  const handler = factory && createMcpHandler(factory, {
     onerror(error) {
       logErr(`[mcp-agents] HTTP MCP error: ${error.message}`);
     },
   });
-  const nodeHandler = toNodeHandler(handler, {
+  const nodeHandler = handler && toNodeHandler(handler, {
     onerror(error) {
       logErr(`[mcp-agents] HTTP adapter error: ${error.message}`);
     },
@@ -952,6 +957,9 @@ async function createHttpMcpHost({
       return;
     }
     if (validateRequest && !validateRequest(req, res)) return;
+    // Reserve the project before reading the body. The destination still
+    // applies the same size limit, auth and MCP protocol validation.
+    if (forward) return forward(req, res);
     void (async () => {
       const chunks = await readBoundedHttpBody(req, MAX_HTTP_REQUEST_BODY_BYTES);
       if (chunks === undefined) {
@@ -987,10 +995,11 @@ async function createHttpMcpHost({
     };
     httpServer.once("error", onError);
     httpServer.once("listening", onListening);
-    httpServer.listen(port, "127.0.0.1");
+    if (socketPath) httpServer.listen(socketPath);
+    else httpServer.listen(port, "127.0.0.1");
   });
 
-  logErr(
+  if (!socketPath && !forward) logErr(
     `[mcp-agents] HTTP MCP listening on http://127.0.0.1:${port}/mcp ` +
       `(provider=${providerName})`,
   );
@@ -1007,7 +1016,7 @@ async function createHttpMcpHost({
     stopAccepting,
     async close() {
       const listenerClosed = stopAccepting();
-      await handler.close();
+      await handler?.close();
       httpServer.closeAllConnections?.();
       await listenerClosed;
     },
@@ -1022,14 +1031,16 @@ async function createHttpMcpHost({
  * --codex-mcp-servers, --goal,
  * --codex_idle_timeout, --codex_cancel_grace, --codex_status_interval, browser
  * provider settings, --timeout, and unknown flags.
- * @returns {{ command: "serve"|"http-auth-headers", provider: string, transport: "stdio"|"http", httpPort: number, httpRuntimeIdleTimeoutMs: number, httpTokenFile?: string, model?: string, modelReasoningEffort?: string, sandboxMode?: string, approvalPolicy?: string, codexWorkspaceNetworkAccess?: boolean, goal?: string, codexIdleTimeoutMs?: number, codexCancelGraceMs?: number, codexStatusIntervalMs?: number, codexStateRoot?: string, codexSessionRetentionDays?: number, codexMcpServers?: string, codexPlugins?: string, forwardHeaders?: string, browserLeaseCommand?: string, browserCommand?: string, browserIdleTimeoutMs?: number, browserViewport?: string, browserAppPort?: number, browserLogFile?: string, browserAllowedUrlPatterns?: string[], defaultTimeoutMs?: number }}
+ * @returns {{ command: "serve"|"http-auth-headers"|"http-rollout"|"http-rollout-status", provider: string, transport: "stdio"|"http", httpSupervisor: boolean, httpPort: number, httpRuntimeIdleTimeoutMs: number, httpTokenFile?: string, model?: string, modelReasoningEffort?: string, sandboxMode?: string, approvalPolicy?: string, codexWorkspaceNetworkAccess?: boolean, goal?: string, codexIdleTimeoutMs?: number, codexCancelGraceMs?: number, codexStatusIntervalMs?: number, codexStateRoot?: string, codexSessionRetentionDays?: number, codexMcpServers?: string, codexPlugins?: string, forwardHeaders?: string, browserLeaseCommand?: string, browserCommand?: string, browserIdleTimeoutMs?: number, browserViewport?: string, browserAppPort?: number, browserLogFile?: string, browserAllowedUrlPatterns?: string[], defaultTimeoutMs?: number }}
  */
 function parseArgs() {
   const args = process.argv.slice(2);
   let command = "serve";
-  if (args[0] === "http-auth-headers") {
+  if (["http-auth-headers", "http-rollout", "http-rollout-status"].includes(args[0])) {
     command = args.shift();
   }
+  const control = command === "http-rollout" || command === "http-rollout-status";
+  let httpSupervisor = false;
   let provider = "codex";
   let transport = "stdio";
   let httpPort = DEFAULT_HTTP_PORT;
@@ -1061,6 +1072,10 @@ function parseArgs() {
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
+    if (control && arg !== "--http-port" && arg !== "--help") {
+      writeStderr(`error: ${command} accepts only --http-port\n`);
+      process.exit(1);
+    }
     if (arg.startsWith("--codex-workspace-network=")) {
       codexWorkspaceNetworkAccess = parseBooleanSetting(
         arg.slice("--codex-workspace-network=".length),
@@ -1108,6 +1123,9 @@ function parseArgs() {
           writeStderr("error: --transport must be stdio or http\n");
           process.exit(1);
         }
+        break;
+      case "--http-supervisor":
+        httpSupervisor = true;
         break;
       case "--http-port": {
         if (i + 1 >= args.length) {
@@ -1406,6 +1424,14 @@ function parseArgs() {
     }
   }
 
+  if (httpSupervisor && (command !== "serve" || transport !== "http" || provider !== "codex")) {
+    writeStderr("error: --http-supervisor requires --provider codex --transport http\n");
+    process.exit(1);
+  }
+  if ((httpSupervisor || control) && process.platform === "win32") {
+    writeStderr("error: HTTP rolling upgrades require POSIX\n");
+    process.exit(1);
+  }
   if (command === "serve" && transport === "http" && provider === "browser") {
     writeStderr(
       `error: HTTP transport is not supported by --provider ${provider}\n`,
@@ -1480,6 +1506,7 @@ function parseArgs() {
     command,
     provider,
     transport,
+    httpSupervisor,
     httpPort,
     httpRuntimeIdleTimeoutMs,
     httpTokenFile,
@@ -8810,7 +8837,9 @@ async function createCodexRuntime({
       generationState.nativeActive.add(threadId);
       return;
     }
-    generationState.nativeActive.delete(threadId);
+    if (generationState.nativeActive.delete(threadId) && generationState.subagentThreads.size) {
+      generationState.subagentIdleSince = performance.now();
+    }
     const held = generationState.heldThreads.get(threadId);
     if (held) held.idleSince = Date.now();
   };
@@ -8827,6 +8856,7 @@ async function createCodexRuntime({
     if (!threadId || !live()) return;
     if (generationState.subagentThreads.has(threadId)) {
       generationState.heldThreads.delete(threadId);
+      generationState.subagentIdleSince = performance.now();
       return;
     }
     holdThread(generationState, threadId);
@@ -9830,6 +9860,7 @@ async function createCodexRuntime({
       // a cold resume would drop the opt-in, and their spawned workers are not
       // released either. A new generation starts with none.
       subagentThreads: new Set(),
+      subagentIdleSince: 0,
       // Canceled setup requests whose late answer may still name a thread.
       lateResultHooks: new Map(),
       frameChunks: [],
@@ -11258,6 +11289,9 @@ async function createCodexRuntime({
           // cannot release it before a continuation it just caused begins.
           const heldForGoal = generationState.heldThreads.get(args.threadId);
           if (heldForGoal && mutating) heldForGoal.idleSince = Date.now();
+          if (mutating && generationState.subagentThreads.has(args.threadId)) {
+            generationState.subagentIdleSince = performance.now();
+          }
           return toolResult(
             params.name === "codex-goal-clear" ? "Codex thread goal cleared." :
               JSON.stringify(result?.goal ?? result ?? null),
@@ -11567,7 +11601,15 @@ async function createCodexRuntime({
   return {
     canonicalProjectCwd,
     buildMcpServer: buildCodexMcpServer,
-    canEvict() {
+    codexSupported: Boolean(codexVersion && codexVersionSupported(codexVersion)),
+    canEvict(draining = false) {
+      // Native continuations can outlive the wrapper turn. Keep a worker
+      // through goal checks, pending unsubscribes and the subagent idle grace.
+      if (draining && (retentionRunning || threadSweepRunning || (app?.alive && (
+        app.nativeActive.size || app.heldThreads.size || app.pending.size ||
+        app.deferredRequests.size || (app.subagentThreads.size &&
+          performance.now() - app.subagentIdleSince < threadIdleGraceMs)
+      )))) return false;
       // A record stranded by generation loss has no writer left in this
       // runtime; counting it would pin the runtime and its App Server slot for
       // the daemon's lifetime. Shutdown releases what it still holds.
@@ -11667,7 +11709,7 @@ function canonicalizeHttpProjectRoot(value) {
   return canonical;
 }
 
-function createCodexRuntimePool({ runtimeOptions, idleTimeoutMs }) {
+function createCodexRuntimePool({ runtimeOptions, idleTimeoutMs, probeRoot, retired }) {
   const entries = new Map();
   let shuttingDown = false;
   let reapPromise;
@@ -11675,6 +11717,7 @@ function createCodexRuntimePool({ runtimeOptions, idleTimeoutMs }) {
   const acquire = async (canonicalProjectCwd) => {
     while (true) {
       if (shuttingDown) throw new Error("Codex runtime pool is shutting down");
+      if (retired.has(canonicalProjectCwd)) throw new Error("Project released during rollout");
       let entry = entries.get(canonicalProjectCwd);
       if (entry?.closing) {
         await entry.closing;
@@ -11689,6 +11732,10 @@ function createCodexRuntimePool({ runtimeOptions, idleTimeoutMs }) {
         };
         entry.promise = createCodexRuntime({
           ...runtimeOptions,
+          // Readiness must not open another owner's project or run retention.
+          ...(probeRoot === canonicalProjectCwd && {
+            stateRoot: join(dirname(probeRoot), "probe-state"), sessionRetentionDays: 0,
+          }),
           projectCwd: canonicalProjectCwd,
         }).then((runtime) => {
           entry.runtime = runtime;
@@ -11725,13 +11772,13 @@ function createCodexRuntimePool({ runtimeOptions, idleTimeoutMs }) {
       const now = performance.now();
       for (const [projectRoot, entry] of entries) {
         const runtime = entry.runtime;
-        if (!runtime) continue;
+        if (!runtime || entry.closing) continue;
         const lastUsedAt = runtime.lastUsedAt();
         if (lastUsedAt !== entry.observedLastUsedAt) {
           entry.observedLastUsedAt = lastUsedAt;
           entry.evictableSince = undefined;
         }
-        if (!runtime.canEvict()) {
+        if (!runtime.canEvict(Boolean(probeRoot))) {
           entry.evictableSince = undefined;
           continue;
         }
@@ -11766,6 +11813,22 @@ function createCodexRuntimePool({ runtimeOptions, idleTimeoutMs }) {
 
   return {
     acquire,
+    async release(projectRoot) {
+      const entry = entries.get(projectRoot);
+      if (entry && !entry.closing && !entry.runtime?.canEvict(true)) return false;
+      // The public client may have disconnected while its private request
+      // was in transit. Fence delayed requests before the first await.
+      retired.add(projectRoot);
+      if (!entry) return true;
+      if (!entry.closing) {
+        // The supervisor queues requests for this root until the reply.
+        // No await between testing ownership and shutting the runtime down.
+        entry.closing = entry.runtime.shutdown("HTTP rollout");
+      }
+      await entry.closing;
+      if (entries.get(projectRoot) === entry) entries.delete(projectRoot);
+      return !entries.has(projectRoot);
+    },
     async shutdown(reason) {
       if (shuttingDown) return;
       shuttingDown = true;
@@ -11781,15 +11844,31 @@ function createCodexRuntimePool({ runtimeOptions, idleTimeoutMs }) {
   };
 }
 
+function validateHttpProject(req, res) {
+  try {
+    const header = "x-mcp-agents-project-root";
+    req.headers[header] = canonicalizeHttpProjectRoot(req.headers[header]);
+    return true;
+  } catch (error) {
+    writeHttpStatus(res, 400, error.message);
+    return false;
+  }
+}
+
 async function runCodexHttpServer({
   httpPort,
   httpTokenFile,
   httpRuntimeIdleTimeoutMs,
+  socketPath,
   ...runtimeOptions
 }) {
+  const probeRoot = socketPath && join(dirname(socketPath), "probe");
+  const retired = new Set();
   const pool = createCodexRuntimePool({
     runtimeOptions: { ...runtimeOptions, confineWorkspaceToProject: true },
     idleTimeoutMs: httpRuntimeIdleTimeoutMs,
+    probeRoot,
+    retired,
   });
   let httpHandle;
   let shutdownPromise;
@@ -11800,11 +11879,13 @@ async function runCodexHttpServer({
       void httpHandle?.stopAccepting();
       await pool.shutdown(reason);
       await httpHandle?.close();
+      if (socketPath && process.connected) process.disconnect();
       process.exitCode = exitCode;
     })();
     return shutdownPromise;
   };
   fatalShutdown = (reason, exitCode) => { void shutdown(reason, exitCode); };
+  const pending = new Map();
   try {
     httpHandle = await createHttpMcpHost({
       factory: async ({ era, requestInfo }) => {
@@ -11812,27 +11893,50 @@ async function runCodexHttpServer({
           "x-mcp-agents-project-root",
         );
         const runtime = await pool.acquire(projectRoot);
+        if (projectRoot === probeRoot && !runtime.codexSupported) {
+          throw new Error(`The worker requires Codex >= ${MINIMUM_CODEX_VERSION}`);
+        }
         return runtime.buildMcpServer(era);
       },
       port: httpPort,
+      socketPath,
       tokenFile: httpTokenFile,
       providerName: "codex",
       validateRequest(req, res) {
-        try {
-          const canonical = canonicalizeHttpProjectRoot(
-            req.headers["x-mcp-agents-project-root"],
-          );
-          req.headers["x-mcp-agents-project-root"] = canonical;
-          return true;
-        } catch (error) {
-          writeHttpStatus(res, 400, error.message);
+        const root = req.headers["x-mcp-agents-project-root"];
+        if (!validateHttpProject(req, res)) return false;
+        if (!socketPath) return true;
+        if (root !== req.headers["x-mcp-agents-project-root"] || retired.has(root)) {
+          writeHttpStatus(res, 409, "Project is no longer available on this worker");
           return false;
         }
+        pending.set(root, (pending.get(root) ?? 0) + 1);
+        res.once("close", () => {
+          const remaining = pending.get(root) - 1;
+          if (remaining) pending.set(root, remaining);
+          else pending.delete(root);
+        });
+        return true;
       },
     });
   } catch (error) {
     await pool.shutdown("HTTP listener startup failed");
     throw error;
+  }
+  if (socketPath) {
+    process.once("disconnect", () => { void shutdown("supervisor disconnected"); });
+    if (!process.connected) return shutdown("supervisor disconnected");
+    process.on("message", async ({ release }) => {
+      if (typeof release !== "string" || shutdownPromise) return;
+      let released = false;
+      try {
+        released = !pending.has(release) && await pool.release(release);
+      } catch {
+        logErr("[mcp-agents] HTTP worker could not confirm project release");
+      }
+      if (process.connected) process.send({ root: release, released }, () => {});
+    });
+    process.send({ ready: 1, version: VERSION }, () => {});
   }
   for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) {
     process.once(signal, () => {
@@ -11850,6 +11954,7 @@ async function main() {
     command,
     provider: providerName,
     transport,
+    httpSupervisor,
     httpPort,
     httpRuntimeIdleTimeoutMs,
     httpTokenFile,
@@ -11877,6 +11982,19 @@ async function main() {
     defaultTimeoutMs,
   } = parseArgs();
 
+  if (command === "http-rollout" || command === "http-rollout-status") {
+    const { requestRollout } = await import("./http-supervisor.js");
+    try {
+      const status = await requestRollout(httpPort, command === "http-rollout" ? {
+        script: fileURLToPath(import.meta.url), version: VERSION,
+      } : undefined);
+      process.stdout.write(JSON.stringify(status) + "\n");
+    } catch (error) {
+      writeStderr(`error: ${error.message}\n`);
+      process.exitCode = 1;
+    }
+    return;
+  }
   if (command === "http-auth-headers") {
     try {
       const token = readHttpBearerToken(httpTokenFile ?? defaultHttpTokenFile());
@@ -11933,8 +12051,24 @@ async function main() {
       forwardHeaders: transport === "http" ? forwardHeaderPatterns : [],
     };
     if (transport === "http") {
+      const socketPath = httpSupervisor && process.send && process.env.MCP_AGENTS_WORKER_SOCKET;
+      if (httpSupervisor && !socketPath) {
+        const { runSupervisor } = await import("./http-supervisor.js");
+        const tokenFile = httpTokenFile ?? defaultHttpTokenFile();
+        await runSupervisor({
+          port: httpPort, script: fileURLToPath(import.meta.url), version: VERSION,
+          token: ensureHttpBearerToken(tokenFile), log: logErr,
+          listen: (forward) => createHttpMcpHost({
+            port: httpPort, tokenFile, forward, validateRequest: validateHttpProject,
+          }),
+          onFatal: (stop) => { fatalShutdown = stop; },
+        });
+        return;
+      }
+      delete process.env.MCP_AGENTS_WORKER_SOCKET;
       await runCodexHttpServer({
         ...codexOptions,
+        socketPath,
         httpPort,
         httpTokenFile: httpTokenFile ?? defaultHttpTokenFile(),
         httpRuntimeIdleTimeoutMs,

@@ -8,10 +8,13 @@
 > agent can delegate work to the other, request a second opinion, or run an
 > independent review without custom glue for each CLI.
 
-> **Using Codex with mcp-agents 0.39.0 or later?** Install Codex CLI 0.177.1 or newer.
-> New sessions default to `gpt-6.3-astra`. Update any explicit Astra 6.2 pins.
-> If you used `--provider codex-legacy`, switch to `--provider codex`.
-> OpenAI [removed the native MCP command](https://github.com/openai/codex/releases/tag/rust-v0.154.0).
+**We support only the latest releases of Codex CLI and Google Chrome.**
+Keep Codex CLI up to date on the bridge host and Chrome on the browser host.
+
+> **Running a shared Codex HTTP daemon?** Enable
+> [rolling upgrades](#rolling-upgrades-for-the-codex-http-daemon) once with
+> `--http-supervisor`. After each package upgrade, run `mcp-agents http-rollout`
+> to switch versions while active checkouts finish their work.
 
 Install one package, then add one MCP server entry per agent you want to expose.
 Each provider has its own tool surface. A client can start it over stdio or
@@ -25,6 +28,7 @@ every backend.
   - [Claude Code calls Codex](#claude-code-calls-codex)
   - [Codex calls Claude Code](#codex-calls-claude-code)
 - [Transport modes](#transport-modes)
+  - [Rolling upgrades for the Codex HTTP daemon](#rolling-upgrades-for-the-codex-http-daemon)
 - [Providers](#providers)
 - [Client configuration](#client-configuration)
 - [Provider reference](#provider-reference)
@@ -41,8 +45,8 @@ every backend.
 - **Long-running work without wishful thinking.** Claude reviews and Codex turns
   have background jobs, bounded result paging, cancellation, and privacy-safe
   progress.
-- **A migration path off native Codex MCP.** MCP clients keep a closed,
-  wrapper-owned interface while the default Codex provider adapts to App Server.
+- **Codex App Server integration.** The bridge exposes a focused set of MCP
+  tools and manages the App Server connection for each workspace.
 - **Durable Codex sessions.** Threads, goals, recovery state, leases, and
   liveness survive clean bridge reconnects.
 - **Optional remote browser access.** The browser provider can proxy Chrome
@@ -55,12 +59,13 @@ every backend.
 ### Prerequisites
 
 - **Node.js 26 or newer**
-- For Claude Code → Codex:
-  [Codex CLI](https://github.com/openai/codex) 0.177.1 or newer,
-  authenticated and available on Claude Code's `PATH`
-- For Codex → Claude Code:
-  [Claude Code](https://docs.anthropic.com/en/docs/claude-code), authenticated
-  and available on Codex's `PATH`
+- For Claude Code → Codex, install the latest
+  [Codex CLI](https://github.com/openai/codex), authenticate it and make it
+  available on Claude Code's `PATH`.
+- For Codex → Claude Code, install
+  [Claude Code](https://docs.anthropic.com/en/docs/claude-code), authenticate
+  it and make it available on Codex's `PATH`.
+- For the browser provider, run the latest Google Chrome on the browser host.
 
 Only configured providers need their corresponding CLI. The browser provider
 has separate lease-helper requirements described in its
@@ -163,7 +168,7 @@ Stdio uses
 Because the protocol era is chosen by the opening exchange, the bridge logs
 twice to stderr: `[mcp-agents] listening (provider: <name>, awaiting protocol
 era)` once the transport accepts input, then `[mcp-agents] ready (provider:
-<name>, era=<legacy|modern>)` once an era is pinned. The `codex` provider
+<name>, era=<era>)` once an era is pinned. The `codex` provider
 logs the same pair as `[mcp-agents] Codex MCP adapter listening` and
 `[mcp-agents] Codex MCP adapter ready`. Wait for the listening line, not the
 ready line, to know the bridge accepts traffic. stdout remains MCP-only.
@@ -228,8 +233,67 @@ blocking `claude` or `gemini` call is canceled, and its CLI process group
 killed, when its client disconnects. An idle runtime is reaped only after every
 finished background job has been read with `codex-status` or `codex-result`, or
 has passed its one-hour retention. `--http-runtime-idle-timeout 0` disables
-reaping entirely, so a runtime whose App Server child died mid-turn keeps its
-thread leases until the daemon stops.
+idle reaping. A rollout can still release an inactive runtime.
+
+#### Rolling upgrades for the Codex HTTP daemon
+
+On POSIX, add `--http-supervisor` to the service command. Switching an
+existing daemon to this mode requires **one restart**. Finish work and
+collect outstanding results in every checkout before that restart.
+
+```bash
+mcp-agents --provider codex --transport http --http-port 8765 --http-supervisor
+```
+
+For subsequent upgrades, open a second terminal under the same account.
+With `npm:mcp-agents` set to `latest`, start by updating just the bridge.
+
+```bash
+mise up npm:mcp-agents
+```
+
+If you normally update **all configured tools**, use this command instead.
+It clears the cached mcp-agents version list and shared npm metadata so
+Mise can pick up a freshly published release.
+
+```bash
+mise cache clear npm:mcp-agents npm-meta && mise up
+```
+
+After either update succeeds, switch the running daemon and check progress.
+
+```bash
+mcp-agents http-rollout --http-port 8765
+mcp-agents http-rollout-status --http-port 8765
+```
+
+The supervisor keeps the URL, bearer token and port. The rollout command
+selects the package it runs from. Before switching, the supervisor sends
+an authenticated MCP `initialize` on a scratch project. The worker checks
+`codex --version` in the daemon's environment. Keep Codex CLI up to date
+there. The check does not run a model turn or verify provider login. A
+failed check leaves the default worker unchanged. The control socket is
+private to the local account and separate from the MCP endpoint.
+
+Both commands report the default version and how many checkouts remain on
+each draining worker. New checkouts use the default immediately. Connections
+to the same canonical project directory, including symlinks, stay together.
+Active requests, native work, pending interactions and unread job outcomes
+keep that checkout on its worker. Read completed results with
+`codex-result` or wait for retention to expire. Once the worker releases
+the runtime, the next request goes to the default version. A draining worker
+stops when it releases its last checkout. Requests are never replayed.
+
+Use a stable executable path for services and helpers. The supervisor reuses
+its original Node executable, flags and environment. If `mise up` also
+upgrades Node or Codex, schedule a quiet restart to pick up those changes.
+The same applies to upgrades of the supervisor itself.
+
+If a worker crashes, its in-memory jobs are lost. Check `http-rollout-status`
+and run `http-rollout` if there is no default worker. Check any interrupted
+operation's outcome before submitting it again.
+
+#### Running as a service
 
 Service managers do not load interactive shell initialization. The examples
 below use the absolute path from `command -v mise` and a working directory
@@ -581,12 +645,10 @@ reported by `command -v node`.
 
 ### `codex`: App Server-backed MCP
 
-The default Codex provider is a wrapper-owned MCP server backed internally by
-the documented stdio JSONL interface of `codex app-server`. It requires Codex
-CLI 0.177.1 or newer. OpenAI currently labels App Server experimental and
-unsupported for production workloads, so the adapter treats it as a
-version-gated private dependency instead of exposing its protocol to MCP
-clients.
+The default provider requires the latest Codex CLI. It communicates with
+`codex app-server` over stdio using JSONL. OpenAI labels App Server
+experimental and unsupported for production workloads. The bridge keeps the
+App Server protocol private and exposes its own MCP tools to clients.
 
 The outer MCP connection owns initialization, discovery, validation, progress,
 jobs, and results. The bridge starts App Server only when needed.
@@ -691,11 +753,11 @@ bounded to 100 records per call.
 `codex-thread-read` pages history through Codex, oldest turn first, with each
 turn's request and final answer, and its `cursor` is opaque. A page too large
 for one result is shrunk; a single turn too large on its own is skipped and
-flagged `historyTruncated`. Legacy-history threads are read in place. Reading a
-paginated thread that no turn is running on loads it briefly under its thread
-lease and releases it again: meanwhile replies, reviews, goal tools, forks, and
-archiving on that thread return `codex_thread_busy`, from the same bridge too,
-and the read returns `codex_thread_busy` while anything else holds the lease.
+flagged `historyTruncated`. Threads with unpaginated history are read in place.
+Reading an idle paginated thread briefly loads it under its thread lease.
+During the read, replies, reviews, goal tools, forks and archiving on that
+thread return `codex_thread_busy`, even on the same bridge. The read itself
+returns `codex_thread_busy` while another operation holds the lease.
 Restore an archived paginated thread with `codex-thread-unarchive` to read its
 history. A listing's `preview` is usually the first user message, so treat
 thread-list output as conversation content. Returned history
@@ -783,8 +845,7 @@ Native goals use App Server's thread goal methods rather than prompt
 conditioning. Goal status, token budget, usage, and elapsed time survive bridge
 restarts. On POSIX, `mcp-agents` shares only Codex's current `goals_1.sqlite`,
 `goals_1.sqlite-wal`, and `goals_1.sqlite-shm` files between otherwise isolated
-App Server SQLite homes. This compatibility assumption is documented rather
-than patch-version-gated; if Codex changes the layout, `mcp-agents` must be
+App Server SQLite homes. If Codex changes the layout, `mcp-agents` must be
 updated to preserve goals across bridge restarts. Durable native goals are
 currently unsupported on Windows.
 
@@ -943,8 +1004,7 @@ keys those credentials by server name plus URL, so the copied server keeps its
 exact source name and URL; a different name with the same URL reports
 `Not logged in`. OAuth credentials kept in a file
 (`mcp_oauth_credentials_store = "file"`) live under the source `CODEX_HOME`,
-are not copied, and do not work. The behavior was verified with Codex CLI
-0.166.0; the bridge does not version-gate the per-tool keys.
+are not copied, and do not work.
 
 Example:
 
@@ -1045,15 +1105,12 @@ Codex config is undefined behavior).
 Caveats:
 
 - Codex keys MCP OAuth credentials in the OS keyring by server name plus URL.
-  The lifted entry keeps the plugin's server name and exact URL, so the login you
-  made for the plugin's server is found (verified with Codex CLI 0.166.0: a plain
-  `[mcp_servers.mobbin] url = "https://api.mobbin.com/mcp"` in a throwaway
-  `CODEX_HOME` used the existing login). A changed name or URL needs a new login;
-  credentials kept in a file under the source `CODEX_HOME` are not copied.
+  The lifted entry preserves both so Codex can reuse your login. A changed
+  name or URL needs a new login. The bridge does not copy credentials kept
+  in a file under the source `CODEX_HOME`.
 - The cache layout (`plugins/cache/<marketplace>/<plugin>/<version>/`) is not
-  documented by Codex. It was verified with Codex CLI 0.166.0 and fails closed:
-  if the layout changes or the directory is absent, the bridge refuses to start
-  the child rather than guessing.
+  documented by Codex. If the layout changes or the directory is absent, the
+  bridge refuses to start the child.
 - The approve-only guarantee covers only the generated user-level config. A
   trusted project's own `.codex/config.toml` is a separate layer and could define
   the same server name with wider tools or approvals; see the server allowlist
@@ -1111,8 +1168,7 @@ services. Codex does not provide a localhost-only switch: enabling it permits
 general outbound access while filesystem writes remain sandbox-bounded.
 
 Approval policy is server-owned and defaults to `never`. Accepted startup values
-are `untrusted`, `on-request`, and `never`. Replace any old `on-failure`
-setting with `on-request` or `never`.
+are `untrusted`, `on-request`, and `never`.
 
 App Server approvals and structured questions are correlated to their turn,
 assigned wrapper-owned interaction IDs, and resolved exactly once. A client that
@@ -1124,8 +1180,9 @@ requests are rejected rather than queued or logged. Interaction waiting does
 not trigger the idle watchdog, but the immutable hard call deadline continues
 to run.
 
-Legacy stdio clients can answer up to eight input or approval rounds per
-foreground Codex call; a form containing several questions counts as one round.
+For inline elicitation over stdio, the bridge allows up to eight input or
+approval rounds per foreground Codex call. A form containing several
+questions counts as one round.
 A call requiring a ninth round returns a tool error. Use a background job for
 longer question sequences.
 
@@ -1324,6 +1381,7 @@ no per-call sandbox toggle.
 
 ### `browser`: advanced remote Chrome pass-through
 
+The browser host must run the latest Google Chrome.
 The browser provider starts a local `chrome-devtools-mcp` process and lazily
 acquires a remote Chrome lease on the first browser tool call. The MCP server
 and every file it writes remain local; only Chrome DevTools Protocol traffic
@@ -1341,7 +1399,7 @@ remain in FIFO order.
 The provider pairs well with **crabbox**: ephemeral, single-tenant boxes that
 terminate on their own caps.
 
-The injected `acquire` helper leases a box, starts Chromium with a remote
+The injected `acquire` helper leases a box, starts Chrome with a remote
 debugging port, opens a matching SSH loopback tunnel, and waits for
 `/json/version` on the local port. When ready, it prints inert UTF-8
 `key=value` data:
@@ -1386,10 +1444,9 @@ duplicate initialize result.
    `node_modules/.bin/chrome-devtools-mcp`
 3. `npx -y chrome-devtools-mcp@latest`
 
-The third path may delay first initialize on npm resolution. Install
-`chrome-devtools-mcp` beside `mcp-agents` or provide an explicit command for
-faster startup; pin it there when a deployment requires a fixed version. The
-package's Node 26 floor stays at or above the downstream's current requirement.
+The third path may delay initialization while npm resolves the package.
+For faster startup, install `chrome-devtools-mcp@latest` beside `mcp-agents`
+or provide an explicit command and keep that installation up to date.
 
 The dependency is development-only. A checkout uses the package-local path;
 published consumers use the `npx` fallback unless they install it separately or
@@ -1432,7 +1489,7 @@ never passed.
 
 Performance trace and Lighthouse descriptions warn that measurements over a
 remote link are not gates. `upload_file` warns that a local path cannot be
-handed directly to remote Chromium.
+handed directly to remote Chrome.
 
 URL restrictions are opt-in because a loopback-only default would break OAuth
 and third-party assets. A hardened deployment can repeat:
