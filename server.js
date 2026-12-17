@@ -242,6 +242,10 @@ const CLAUDE_QUOTA_FALLBACK_MESSAGE =
   "Claude: Fable credits exhausted; retrying with the default model";
 const CLAUDE_QUOTA_DEFAULT_ERROR =
   "Claude: this model requires usage credits";
+const CLAUDE_LOGIN_EXPIRED =
+  "Claude: authentication failed because the login expired. Run `claude auth login` or check your proxy settings.";
+const CLAUDE_AUTH_FAILED =
+  "Claude: authentication failed. Check your proxy credentials or run `claude auth login`.";
 const CLAUDE_QUOTA_UNSAFE_ERROR =
   "Claude: Fable credits exhausted; automatic retry withheld because " +
   "absence of model or tool work could not be established";
@@ -380,11 +384,11 @@ const TERMINAL_CLAUDE_JOB_STATES = new Set([
   "failed",
   "canceled",
 ]);
-const CLAUDE_REVIEW_SETTINGS = JSON.stringify({
+const CLAUDE_REVIEW_SETTINGS = {
   disableAllHooks: true,
   disableAgentView: true,
   disableArtifact: true,
-});
+};
 const CLAUDE_REVIEW_SYSTEM_PROMPT = [
   "Act as a leaf, read-only code reviewer and return one self-contained verdict.",
   "Use repository instructions as project context, but do not delegate, invoke",
@@ -532,7 +536,7 @@ function toStringArg(value) {
  * `type:"result"` entry holds the answer; both are supported.
  * @param {string} provider
  * @param {string} output
- * @returns {{ text: string, isError: boolean, quotaExhausted?: boolean, noModelWork?: boolean }}
+ * @returns {{ text: string, isError: boolean, authError?: string, quotaExhausted?: boolean, noModelWork?: boolean }}
  */
 function normalizeToolOutput(provider, output) {
   if (provider !== "claude") return { text: output, isError: false };
@@ -571,11 +575,11 @@ function normalizeToolOutput(provider, output) {
 }
 
 /**
- * Classify provider quota failures without exposing their payloads.
+ * Classify terminal provider errors without exposing their payloads.
  * Zero usage proves no model work, not absence of startup-hook side effects.
  * @param {object} result Terminal Claude result event.
  * @param {object[]} [events] Events accompanying a JSON result.
- * @returns {{ quotaExhausted: boolean, noModelWork: boolean }}
+ * @returns {{ authError?: string, quotaExhausted: boolean, noModelWork: boolean }}
  */
 function classifyClaudeResult(result, events = []) {
   const zeroCounts = (value, depth = 0) => {
@@ -604,9 +608,22 @@ function classifyClaudeResult(result, events = []) {
     (event?.type === "user" && Array.isArray(event.message?.content) &&
       event.message.content.some((part) => part?.type === "tool_result"))
   );
+  const failed = result.type === "result" && result.is_error === true;
+  const quotaExhausted = failed && result.api_error === "model_requires_usage_credits";
+  let authError;
+  if (failed && !quotaExhausted) {
+    // Local login expiry can arrive as subtype "success" without an API error.
+    const text = typeof result.result === "string" ? result.result.trimStart() : "";
+    if (/^Failed to authenticate: this login reached its time limit/i.test(text)) {
+      authError = CLAUDE_LOGIN_EXPIRED;
+    } else if (result.api_error === "authentication_error" || result.api_error_status === 401 ||
+        /^(?:Failed to authenticate|Not logged in|Invalid API key)\b/i.test(text)) {
+      authError = CLAUDE_AUTH_FAILED;
+    }
+  }
   return {
-    quotaExhausted: result.type === "result" && result.is_error === true &&
-      result.api_error === "model_requires_usage_credits",
+    authError,
+    quotaExhausted,
     noModelWork: result.num_turns === 1 && result.duration_api_ms === 0 &&
       (result.total_cost_usd === undefined || result.total_cost_usd === 0) &&
       tokenFields.every((key) => usage?.[key] === 0) &&
@@ -2351,12 +2368,61 @@ function probeCliVersion(command, opts = {}) {
 }
 
 /**
- * Build one-shot review arguments without relaxing isolation on a retry.
- * @param {string} model Claude model for this attempt.
- * @returns {string[]} Claude CLI arguments.
+ * Keep the endpoint and bearer token from one source. Never combine a user's
+ * token with a caller-selected endpoint or import the rest of the user env.
+ * @returns {{ base: string, token: string, localHost?: string } | undefined}
  */
-function buildClaudeReviewArgs(model) {
-  return [
+function claudeReviewProxy() {
+  const conflicts = [
+    "ANTHROPIC_API_KEY", "ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+  ];
+  if (process.env.ANTHROPIC_BASE_URL || process.env.ANTHROPIC_AUTH_TOKEN ||
+      conflicts.some((name) => process.env[name])) return;
+
+  const dir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
+  const settings = readBoundedJson(join(dir, "settings.json"), { followSymlinks: true });
+  if (settings.failed) {
+    logErr("[mcp-agents] Claude review: could not read user settings, skipping proxy inheritance");
+    return;
+  }
+  const env = settings.value?.env;
+  if (!env?.ANTHROPIC_BASE_URL || conflicts.some((name) => env[name])) return;
+  const { ANTHROPIC_BASE_URL: base, ANTHROPIC_AUTH_TOKEN: token } = env;
+  const url = typeof base === "string" ? URL.parse(base) : null;
+  const loopback = url && /^(?:127\.\d+\.\d+\.\d+|localhost|\[::1\])$/u.test(url.hostname);
+  // Only a bare origin can be pinned in argv. Paths can contain secrets.
+  if (!url || (base !== url.origin && base !== url.origin + "/") ||
+      !(url.protocol === "https:" || (url.protocol === "http:" && loopback)) ||
+      typeof token !== "string" || !/^[!-~]{1,8192}$/u.test(token)) {
+    logErr("[mcp-agents] Claude review: invalid proxy URL or token, skipping proxy inheritance");
+    return;
+  }
+  return { base, token, localHost: loopback ? url.hostname : undefined };
+}
+
+/**
+ * Pin the proxy origin above project settings. The token stays in the child
+ * environment, never in the command line.
+ * @param {string} model Claude model for this attempt.
+ * @returns {{args: string[], env: Record<string, string>}}
+ */
+function buildClaudeReviewInvocation(model) {
+  const proxy = claudeReviewProxy();
+  const env = { ...process.env, NO_COLOR: "1" };
+  const settings = { ...CLAUDE_REVIEW_SETTINGS };
+  if (proxy) {
+    // Keep loopback traffic local even when a project sets an HTTP proxy.
+    // Never put the parent process's proxy URLs (possibly with auth) in argv.
+    settings.env = {
+      ANTHROPIC_BASE_URL: proxy.base,
+      CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1",
+      ...(proxy.localHost && { NO_PROXY: proxy.localHost, no_proxy: proxy.localHost }),
+    };
+    Object.assign(env, settings.env, { ANTHROPIC_AUTH_TOKEN: proxy.token });
+  }
+  const args = [
     ...buildClaudeModelArgs(model),
     "--no-session-persistence",
     "-p",
@@ -2368,7 +2434,7 @@ function buildClaudeReviewArgs(model) {
     "--setting-sources",
     "project",
     "--settings",
-    CLAUDE_REVIEW_SETTINGS,
+    JSON.stringify(settings),
     "--disable-slash-commands",
     "--strict-mcp-config",
     "--tools",
@@ -2378,6 +2444,7 @@ function buildClaudeReviewArgs(model) {
     "--append-system-prompt",
     CLAUDE_REVIEW_SYSTEM_PROMPT,
   ];
+  return { args, env };
 }
 
 function claudeJobTools(jobTimeoutMs) {
@@ -2738,9 +2805,11 @@ function createClaudeJobRuntime({
     if (event.type === "result") {
       const resultText = typeof event.result === "string" ? event.result : "";
       const resultBytes = Buffer.byteLength(resultText, "utf8");
+      const { quotaExhausted, authError } = classifyClaudeResult(event);
       job.attemptResult = {
         isError: event.is_error === true,
-        quotaExhausted: classifyClaudeResult(event).quotaExhausted,
+        quotaExhausted,
+        authError,
         tooLarge: resultBytes > MAX_BUFFER_BYTES,
         text: resultBytes > MAX_BUFFER_BYTES ? "" : resultText,
       };
@@ -2769,11 +2838,12 @@ function createClaudeJobRuntime({
     job.stdoutBuffer = Buffer.alloc(0);
     let child;
     try {
-      child = spawn(command, buildClaudeReviewArgs(job.model), {
+      const { args, env } = buildClaudeReviewInvocation(job.model);
+      child = spawn(command, args, {
         cwd: job.cwd,
         detached: true,
         stdio: ["pipe", "pipe", "pipe"],
-        env: { ...process.env, NO_COLOR: "1" },
+        env,
       });
     } catch {
       transitionTerminal(job, "failed", "Claude: failed to start provider");
@@ -2876,7 +2946,7 @@ function createClaudeJobRuntime({
         return;
       }
       if (attemptResult?.isError) {
-        transitionTerminal(job, "failed", "Claude: provider returned an error");
+        transitionTerminal(job, "failed", attemptResult.authError ?? "Claude: provider returned an error");
         return;
       }
       if (attemptResult?.text.trim()) {
@@ -3065,6 +3135,7 @@ function createClaudeJobRuntime({
         {
           jobId: job.jobId,
           state: job.state,
+          message: job.statusMessage,
           resultAvailable: false,
         },
       );
@@ -3621,7 +3692,7 @@ function selectCodexMcpServers(config, names) {
   return selected;
 }
 
-const CODEX_PLUGIN_MAX_JSON_BYTES = 1024 * 1024;
+const MAX_CONFIG_JSON_BYTES = 1024 * 1024;
 const CODEX_PLUGIN_SERVER_NAME = /^[A-Za-z0-9_-]{1,64}$/u;
 const CODEX_PLUGIN_SERVER_KEYS = new Set(["type", "url"]);
 const CODEX_PLUGIN_SKIP_LOG_LIMIT = 20;
@@ -3631,28 +3702,28 @@ const CODEX_PLUGIN_HTTP_TYPES = new Set(["http", "streamable-http", "streamable_
 class CodexPluginRefusal extends Error {}
 
 /**
- * Read a bounded JSON file through one descriptor: O_NOFOLLOW refuses a
- * symlink and `fstat` on the opened descriptor proves a regular file within
- * the size cap, so nothing can be swapped between check and read. Never throws
- * and never exposes the content or the error.
+ * Read a bounded regular JSON file through one descriptor. Codex plugin
+ * manifests refuse symlinks. User-owned Claude settings may be dotfile links.
  * @param {string} path
+ * @param {{followSymlinks?: boolean}} [options]
  * @returns {{ absent: true } | { failed: true } | { value: unknown }}
  */
-function readCodexPluginJson(path) {
+function readBoundedJson(path, { followSymlinks = false } = {}) {
   let fd;
   try {
     fd = openSync(
       path,
-      fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
+      fsConstants.O_RDONLY | (followSymlinks ? 0 : fsConstants.O_NOFOLLOW ?? 0) |
+        (fsConstants.O_NONBLOCK ?? 0),
     );
   } catch (err) {
     return err?.code === "ENOENT" ? { absent: true } : { failed: true };
   }
   try {
     const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.size > CODEX_PLUGIN_MAX_JSON_BYTES) return { failed: true };
+    if (!stat.isFile() || stat.size > MAX_CONFIG_JSON_BYTES) return { failed: true };
     const buffer = readFileSync(fd);
-    if (buffer.length > CODEX_PLUGIN_MAX_JSON_BYTES) return { failed: true };
+    if (buffer.length > MAX_CONFIG_JSON_BYTES) return { failed: true };
     return { value: JSON.parse(buffer.toString("utf8")) };
   } catch {
     return { failed: true };
@@ -3747,7 +3818,7 @@ function liftCodexPluginServers(id, sourcePlugins, sourceCodexHome, refuse) {
     join(versionRoot, "plugin.json"),
     join(hiddenManifestDir, "plugin.json"),
   ]) {
-    const result = readCodexPluginJson(path);
+    const result = readBoundedJson(path);
     if (result.absent) continue;
     if (result.failed || !isTomlTable(result.value)) {
       throw refuse("plugin manifest is unreadable or invalid");
@@ -3759,7 +3830,7 @@ function liftCodexPluginServers(id, sourcePlugins, sourceCodexHome, refuse) {
   // Union of every place Codex might read server declarations.
   const tables = [];
   const addFile = (path, required) => {
-    const result = readCodexPluginJson(path);
+    const result = readBoundedJson(path);
     if (result.absent && !required) return;
     if (result.absent || result.failed || !isTomlTable(result.value) ||
         !isTomlTable(result.value.mcpServers)) {
@@ -12012,7 +12083,10 @@ async function main() {
     timeout_ms: {
       type: "integer",
       minimum: 1,
-      description: `Optional timeout override (default ${effectiveTimeout}ms)`,
+      ...(providerName === "claude" ? {
+        default: effectiveTimeout,
+        description: `Omit to use the ${effectiveTimeout}ms default. Override only for an explicit deadline. Use claude-start for long reviews.`,
+      } : { description: `Optional timeout override (default ${effectiveTimeout}ms)` }),
     },
     ...backend.extraProperties,
   };
@@ -12217,20 +12291,22 @@ async function main() {
           : backend.buildArgs(prompt, extraOpts);
         attempts += 1;
         let result;
+        let normalized;
         try {
           result = await runCli(backend.command, cliArgs, buildCliOpts(remainingMs));
+          normalized = normalizeToolOutput(providerName, result.output);
         } catch (err) {
           checkRequest();
           const failure = err.cliFailure;
-          if (providerName !== "claude" || !failure || failure.signal ||
-              failure.timedOut || ![0, 1].includes(failure.code) ||
-              !normalizeToolOutput("claude", failure.output).quotaExhausted) {
-            throw err;
+          if (providerName !== "claude" || !failure) throw err;
+          if (failure.timedOut) {
+            throw new Error(`Claude: timed out after ${timeoutMs}ms`);
           }
-          result = { output: failure.output };
+          if (failure.signal || ![0, 1].includes(failure.code)) throw err;
+          normalized = normalizeToolOutput("claude", failure.output);
+          if (!normalized.quotaExhausted && !normalized.authError) throw err;
         }
         checkRequest();
-        const normalized = normalizeToolOutput(providerName, result.output);
 
         if (normalized.quotaExhausted) {
           reapCliAttempt();
@@ -12247,7 +12323,7 @@ async function main() {
         }
 
         if (normalized.isError) {
-          const msg = normalized.text.trim() || `${backend.command} returned is_error=true`;
+          const msg = normalized.authError || normalized.text.trim() || `${backend.command} returned is_error=true`;
           logErr(
             `[mcp-agents] tools/call: provider returned error payload (provider=${providerName})`,
           );

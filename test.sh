@@ -1213,7 +1213,9 @@ test_claude_tools_schema "legacy claude_code keeps prompt and caller timeout com
    (($s.properties | keys | sort) == ["model","prompt","timeout_ms"]) and
    ($s.properties.model.default == "claude-opus-5-5") and
    ($s.properties.model.enum == ["claude-opus-5-5","claude-fable-5-2"]) and
-   ($s.properties.timeout_ms.minimum == 1)'
+   ($s.properties.timeout_ms.minimum == 1) and
+   ($s.properties.timeout_ms.default == 900000) and
+   ($s.properties.timeout_ms.description | contains("Omit"))'
 
 # ---------- Gemini provider ----------
 test_tools_list "tools/list --provider gemini → gemini (300s default)" \
@@ -1857,6 +1859,10 @@ fs.appendFileSync(process.env.MCP_AGENTS_TEST_CHILD_REGISTRY, `${process.pid}\n`
 fs.writeFileSync(`${base}.json`, JSON.stringify({
   pid: process.pid,
   argv,
+  userProxy: process.env.ANTHROPIC_AUTH_TOKEN === "SENTINEL_PROXY_TOKEN",
+  extraEnv: process.env.MCP_UNRELATED === "SENTINEL_UNRELATED",
+  parentKey: process.env.ANTHROPIC_API_KEY === "SENTINEL_PARENT_KEY",
+  scrub: process.env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB === "1",
   cwd: process.cwd(),
   streaming,
   startedAt: Date.now(),
@@ -1930,7 +1936,17 @@ const quotaResponse = () => {
   if (prompt.includes("EXIT2")) code = 2;
   if (prompt.includes("OVERSIZE")) error.result = "O".repeat((10 * 1024 * 1024) + 1024);
   if (prompt.includes("WRONG_CODE")) error.api_error = "rate_limit_error";
-  if (prompt.includes("AUTH")) error.api_error = "authentication_error";
+  if (prompt.includes("AUTH")) {
+    error.api_error = "authentication_error";
+    error.api_error_status = 401;
+    if (prompt.includes("STATUS")) delete error.api_error;
+    else delete error.api_error_status;
+    if (prompt.includes("LOGIN")) {
+      delete error.api_error;
+      error.result = "Failed to authenticate: this login reached its time limit and cannot be renewed. SENTINEL_LOGIN";
+    }
+    process.stderr.write("SENTINEL_AUTH_STDERR");
+  }
   if (prompt.includes("ARRAY")) {
     payload = [{ type: "system", subtype: "init" }, apiError, error];
   }
@@ -2157,16 +2173,39 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  symlinkSync,
+  writeFileSync,
 } from "node:fs";
 
 const [stubDir, serverDir, scenario] = process.argv.slice(2);
 const captureDir = `${stubDir}/captures`;
 mkdirSync(captureDir, { recursive: true });
 const terminalStates = new Set(["completed", "failed", "canceled"]);
+const env = { ...process.env, HOME: stubDir, CLAUDE_CONFIG_DIR: `${stubDir}/config` };
+for (const name of Object.keys(env)) {
+  if (/^(ANTHROPIC_|CLAUDE_CODE_)/.test(name)) delete env[name];
+}
+const settings = {
+  ANTHROPIC_BASE_URL: "http://127.0.0.1:8317",
+  ANTHROPIC_AUTH_TOKEN: "SENTINEL_PROXY_TOKEN",
+  ANTHROPIC_API_KEY: "",
+  MCP_UNRELATED: "SENTINEL_UNRELATED",
+};
+if (scenario.startsWith("proxy-")) {
+  if (scenario === "proxy-parent") env.ANTHROPIC_API_KEY = "SENTINEL_PARENT_KEY";
+  if (scenario === "proxy-https") settings.ANTHROPIC_BASE_URL = "https://gateway.example";
+  if (scenario === "proxy-default") delete env.CLAUDE_CONFIG_DIR;
+  const dir = env.CLAUDE_CONFIG_DIR ?? `${env.HOME}/.claude`;
+  mkdirSync(dir);
+  writeFileSync(`${stubDir}/user.json`, JSON.stringify({
+    env: settings, hooks: { Stop: ["SENTINEL_HOOK"] },
+  }));
+  symlinkSync(`${stubDir}/user.json`, `${dir}/settings.json`);
+}
 const child = spawn("node", ["server.js", "--provider", "claude"], {
   cwd: serverDir,
   env: {
-    ...process.env,
+    ...env,
     PATH: `${stubDir}:${process.env.PATH}`,
     MCP_STUB_CLAUDE_CAPTURE_DIR: captureDir,
     MCP_AGENTS_TEST_CLAUDE_JOB_TIMEOUT_MS:
@@ -2358,7 +2397,29 @@ try {
   }, 1);
   send({ jsonrpc: "2.0", method: "notifications/initialized" });
 
-  if (scenario.startsWith("quota-blocking-")) {
+  if (scenario === "proxy-invalid") {
+    for (const patch of [
+      { ANTHROPIC_BASE_URL: undefined }, { ANTHROPIC_AUTH_TOKEN: "" },
+      { ANTHROPIC_AUTH_TOKEN: "invalid\nSENTINEL_PROXY_TOKEN" },
+      { ANTHROPIC_BASE_URL: "http://proxy.example" },
+      { ANTHROPIC_BASE_URL: "https://SENTINEL_HOOK@proxy.example" },
+      { ANTHROPIC_BASE_URL: "https://proxy.example/SENTINEL_HOOK" },
+      { ANTHROPIC_BASE_URL: "https://proxy.example/?SENTINEL_HOOK" },
+      { ANTHROPIC_BASE_URL: "https://proxy.example/#SENTINEL_HOOK" },
+    ]) {
+      writeFileSync(`${stubDir}/user.json`, JSON.stringify({ env: { ...settings, ...patch } }));
+      const job = await startJob("NORMAL");
+      await statusUntilTerminal(job.jobId);
+    }
+    writeFileSync(`${stubDir}/user.json`, "{SENTINEL_HOOK");
+    const job = await startJob("NORMAL");
+    await statusUntilTerminal(job.jobId);
+  } else if (scenario.startsWith("proxy-")) {
+    const job = await startJob("EMPTY_THEN_OK");
+    await statusUntilTerminal(job.jobId);
+    await result(job.jobId);
+    data.legacy = await callTool("claude_code", { prompt: "LEGACY" });
+  } else if (scenario.startsWith("quota-blocking-")) {
     const prompt = scenario.slice("quota-blocking-".length);
     const quotaRequestId = "quota-blocking-request";
     const quotaStartedAt = Date.now();
@@ -8022,11 +8083,38 @@ test_closed_stderr_shutdown "closed stderr exits without an EPIPE shutdown spin"
 test_oversized_frame_shutdown "an over-limit frame shuts down instead of orphaning the bridge"
 
 # Stub-based Claude one-shot review tests (fast — no real Claude needed).
+for proxy_case in default custom https parent invalid; do
+  test_claude_job "Claude review proxy settings: $proxy_case" "proxy-$proxy_case" \
+    'def setting($name): (.meta.argv | .[index($name) + 1]);
+     ([.frames, .stderr, .captures] | tostring | contains("SENTINEL_") | not) and
+     (.captures | all(.meta.extraEnv == false)) and
+     (if .scenario == "proxy-invalid" then
+        (.captures | length == 9)
+      else
+        (.captures | length == 3) and
+        (.data.results[0].result.structuredContent.text == "CLAUDE_RETRY_OK") and
+        (.data.legacy.result.content[0].text == "LEGACY_CLAUDE_OK")
+      end) and
+     (.scenario as $scenario | .captures | all(
+       (.meta.parentKey == ($scenario == "proxy-parent")) and
+       (if .meta.streaming and ($scenario == "proxy-default" or $scenario == "proxy-custom" or $scenario == "proxy-https") then
+          .meta.userProxy and .meta.scrub and
+          (setting("--setting-sources") == "project") and
+          ((setting("--settings") | fromjson) == {
+            disableAllHooks:true,disableAgentView:true,disableArtifact:true,
+            env:({CLAUDE_CODE_SUBPROCESS_ENV_SCRUB:"1"} + (if $scenario == "proxy-https" then
+              {ANTHROPIC_BASE_URL:"https://gateway.example"}
+            else
+              {ANTHROPIC_BASE_URL:"http://127.0.0.1:8317",NO_PROXY:"127.0.0.1",no_proxy:"127.0.0.1"}
+            end))})
+        else (.meta.userProxy == false) end)))'
+done
+
 # Claude quota fallback regressions.
 for quota_path in blocking background; do
   quota_followup=0
   [ "$quota_path" = background ] && quota_followup=1
-  for quota_variant in NORMAL OPUS EXIT0 ARRAY DESCENDANT LATE_DESCENDANT SUCCESS_DRAIN_DESCENDANT EMPTY_AFTER EMPTY_AFTER_TWICE REPEAT WORK MISSING SUBAGENT TOOL ASSISTANT MODEL_USAGE API_TIME COST CACHE_USAGE SECOND_TURN SERVER_TOOL EXIT2 SIGNAL OVERSIZE WRONG_CODE AUTH AUTH_EXIT0 MALFORMED TEXT EMPTY_BEFORE SAFE_EMPTY_BEFORE EMPTY_BEFORE_EMPTY_AFTER; do
+  for quota_variant in NORMAL OPUS EXIT0 ARRAY DESCENDANT LATE_DESCENDANT SUCCESS_DRAIN_DESCENDANT EMPTY_AFTER EMPTY_AFTER_TWICE REPEAT WORK MISSING SUBAGENT TOOL ASSISTANT MODEL_USAGE API_TIME COST CACHE_USAGE SECOND_TURN SERVER_TOOL EXIT2 SIGNAL OVERSIZE WRONG_CODE AUTH AUTH_EXIT0 AUTH_STATUS_ARRAY AUTH_LOGIN AUTH_LOGIN_EXIT0 MALFORMED TEXT EMPTY_BEFORE SAFE_EMPTY_BEFORE EMPTY_BEFORE_EMPTY_AFTER; do
     if [ "$quota_path" = background ]; then
       case "$quota_variant" in LATE_DESCENDANT|SUCCESS_DRAIN_DESCENDANT) continue ;; esac
     fi
@@ -8049,7 +8137,7 @@ for quota_path in blocking background; do
           quota_success=false
           quota_models='["claude-fable-5-2"]'
         fi ;;
-      WRONG_CODE|AUTH|AUTH_EXIT0|MALFORMED|OVERSIZE)
+      WRONG_CODE|AUTH*|MALFORMED|OVERSIZE)
         quota_attempts=1
         quota_success=false
         quota_models='["claude-fable-5-2"]' ;;
@@ -8105,9 +8193,17 @@ for quota_path in blocking background; do
             (if "'"$quota_variant"'" == "TEXT" then "model_requires_usage_credits"
              else "QUOTA_DEFAULT_OK" end)
         else true end) and
-       (if "'"$quota_path:$quota_variant"'" == "blocking:AUTH_EXIT0" then
-          .data.quotaResult.result.content[0].text == "SENTINEL_QUOTA_PROVIDER_ERROR"
-        else ((.frames | tostring) | contains("SENTINEL_") | not) end) and
+       ((.frames | tostring) | contains("SENTINEL_") | not) and
+       (if ("'"$quota_variant"'" | startswith("AUTH")) then
+          (.data.quotaResult.result.content[0].text | contains("authentication failed")) and
+          (if ("'"$quota_variant"'" | contains("LOGIN")) then
+             (.data.quotaResult.result.content[0].text | contains("login expired"))
+           else true end) and
+          (if '"$quota_followup"' == 1 then
+             (.data.quotaTerminal.result.structuredContent.message | contains("authentication failed")) and
+             (.data.quotaResult.result.structuredContent.message == .data.quotaTerminal.result.structuredContent.message)
+           else true end)
+        else true end) and
        (.stderr | contains("SENTINEL_") | not) and
        (if ('"$quota_models"' | index("default")) != null then
           ((if '"$quota_followup"' == 1 then .frames | tostring else .stderr end) |
@@ -8141,7 +8237,9 @@ for quota_path in blocking background; do
           (.data.quotaTerminal.result.structuredContent.state ==
             (if "'"$quota_stop"'" == "CANCEL" then "canceled" else "failed" end)) and
           (.data.followupResult.result.content[0].text == "CLAUDE_REVIEW_OK")
-        elif "'"$quota_stop"'" == "DEADLINE" then .data.quotaResult.result.isError == true
+        elif "'"$quota_stop"'" == "DEADLINE" then
+          .data.quotaResult.result.isError == true and
+          .data.quotaResult.result.content[0].text == "Claude: timed out after 150ms"
         else .data.pings[-1].result.content[0].text == "pong" end)'
   done
 done

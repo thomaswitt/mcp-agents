@@ -142,8 +142,8 @@ Ask Codex for an independent Claude review, for example:
 > regressions.
 
 For substantial reviews, Codex should use `claude-start` →
-`claude-status` → `claude-result`. The blocking `claude_code` tool is intended
-for small prompts.
+`claude-status` → `claude-result`. For short requests, call `claude_code` with
+just the prompt. Omit `timeout_ms` to use the 900-second default.
 
 This quickstart uses the default client-managed stdio transport. The optional
 [shared HTTP mode](#shared-http-daemon) avoids one bridge process per client.
@@ -1210,8 +1210,40 @@ For substantial second opinions and code reviews:
    `nextOffset` until `done` is `true`.
 4. Call `claude-cancel` if the verdict is no longer needed.
 
-Use the blocking `claude_code` tool only for small prompts that can comfortably
-finish inside one MCP request.
+Use the blocking `claude_code` tool for small prompts that can comfortably
+finish inside one MCP request. Omit `timeout_ms` unless you need a specific
+deadline. An explicit value replaces the server default. If that limit
+expires, the error reports the timeout in milliseconds. The MCP client can
+still end the request earlier.
+
+#### Using a Claude proxy for background reviews
+
+If you already use a gateway with Claude Code, `claude-start` can reuse the
+`ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` pair from the `env` section
+of `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`). The
+bridge reads this file before each attempt, including retries. Keep your
+token there. No change to your MCP client configuration is required.
+
+- Use a canonical HTTPS origin such as `https://gateway.example.com` or
+  local HTTP such as `http://127.0.0.1:8317`. A trailing slash is fine.
+  Paths, credentials in the URL, queries and fragments are excluded.
+- The bridge skips inheritance if its environment already selects an
+  endpoint, credential or cloud provider. A missing, unreadable, incomplete
+  or conflicting configuration leaves the usual project-only launch in
+  place. An empty `ANTHROPIC_API_KEY` is compatible with a bearer token.
+- Reviews keep `--setting-sources project`. The bridge pins the origin
+  through `--settings`, passes the token through the Claude process
+  environment and enables Claude Code's
+  [subprocess credential scrub](https://code.claude.com/docs/en/env-vars#what-the-subprocess-environment-scrub-removes).
+  Local gateway traffic bypasses HTTP proxies. Review only trusted projects.
+  Project settings still apply, and the scrub depends on the installed Claude
+  Code version.
+
+Both tools report recognized authentication failures with a fixed message.
+For an expired login, run `claude auth login`. If you use a proxy, check the
+URL and token together. Background jobs include the message in
+`claude-status` and `claude-result`. Claude Code can retry individual HTTP
+requests. Once it reports an authentication failure, the bridge stops.
 
 <details>
 <summary>Claude tool contracts, limits, and isolation</summary>

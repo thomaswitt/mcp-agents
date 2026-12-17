@@ -45,6 +45,7 @@ NEVER write to stdout in server mode — it's the MCP JSON-RPC transport. Use `l
 
 ## Gotchas
 
+- For direct `claude_code` calls omit `timeout_ms` to use the 900-second default unless an explicit deadline is required. Use `claude-start` → `claude-status` → `claude-result` for substantial reviews. Keep `--setting-sources project` and the read-only review restrictions. Only inherit a validated user proxy origin and its matching bearer token together. Keep the token out of argv and diagnostics, and return fixed authentication messages on both paths.
 - `package.json` must stay in the `files` array — the server reads it at runtime for `VERSION`
 - Child process stdin must be closed immediately (`child.stdin?.end()`) or the CLI hangs waiting for EOF
 - The `keepAlive` interval prevents premature exit when stdin EOF arrives before async handlers complete
