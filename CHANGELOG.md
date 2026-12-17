@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.41.0] - 2026-12-17
+
+### Added
+
+- Claude background reviews can reuse a proxy origin and bearer token from
+  the user's Claude settings while keeping project-only review isolation.
+  Explicit provider settings in the bridge environment take precedence.
+
+### Fixed
+
+- Both Claude tools now identify expired logins and authentication failures
+  with redacted guidance, including when Claude exits with status 1.
+- Direct `claude_code` calls advertise the 900-second default and recommend
+  omitting `timeout_ms`. Explicit deadlines still work. A bridge timeout now
+  reports the configured limit instead of a generic `SIGKILL` error.
+
 ## [0.40.0] - 2026-12-15
 
 ### Added
