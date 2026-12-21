@@ -489,7 +489,7 @@ on the thread's model requests.
 | Provider | Best for | Under the hood | State model |
 | --- | --- | --- | --- |
 | `codex` | Implementation, reviews, steering, goals, and resumable sessions | Wrapper-owned MCP adapter over `codex app-server --stdio` | Durable threads and native goals |
-| `claude` | One-shot help and independent read-only reviews | Claude Code CLI at `xhigh` effort, with Opus 5.5 by default and optional Sonnet 5.5 or Fable 5.2 | Blocking calls and connection-local review jobs |
+| `claude` | One-shot help and independent read-only reviews | Claude Code CLI at `xhigh` effort, with Opus 5.6 by default and optional Opus 5.5, Sonnet 5.5 or Fable 5.2 | Blocking calls and connection-local review jobs |
 
 ### Also supported
 
@@ -1296,11 +1296,15 @@ The first permitted model in table order is the default for both tools.
 
 | Family | Tool argument `model` |
 | --- | --- |
+| `opus` | `claude-opus-5-6` |
 | `opus` | `claude-opus-5-5` |
 | `sonnet` | `claude-sonnet-5-5` |
 | `fable` | `claude-fable-5-2` |
 
-[Sonnet 5.5 requires Claude Code v2.1.284 or later](https://code.claude.com/docs/en/model-config#model-aliases).
+Use [Claude Code v2.1.354 or later for Opus 5.6](https://code.claude.com/docs/en/model-config#model-aliases)
+and v2.1.284 or later for Sonnet 5.5. To pin Opus 5.5, use
+`--claude-allow-models claude-opus-5-5`. The `opus` family includes both versions.
+
 Each flag overrides its matching environment variable,
 `MCP_AGENTS_CLAUDE_ALLOW_MODELS` or `MCP_AGENTS_CLAUDE_DENY_MODELS`. Denials
 win over allowances. The server refuses to start if a name is unknown, an
@@ -1366,7 +1370,7 @@ operators can replace it with `--timeout <seconds>` at server startup.
 `claude_code` and `claude-start` use `xhigh` effort. To select a model for one
 call, pass its exact ID, for example `"model": "claude-sonnet-5-5"`.
 
-Without filters, Fable falls back to Opus 5.5 on overload or unavailability.
+Without filters, Fable falls back to Opus 5.6 on overload or unavailability.
 If Fable returns `model_requires_usage_credits`, the bridge can retry once with
 `--model default`, which Claude resolves using the account's current default.
 With filters, both fallback paths use an explicit permitted ID, preferring
@@ -1392,7 +1396,7 @@ are exposed.
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `prompt` | `string` | yes | Prompt sent to Claude Code |
-| `model` | `string` | no | One of the [permitted model IDs](#restricting-claude-models), defaulting to Opus 5.5 when permitted |
+| `model` | `string` | no | One of the [permitted model IDs](#restricting-claude-models), defaulting to Opus 5.6 when permitted |
 | `timeout_ms` | `integer` | no | Timeout in milliseconds; default 900,000 / 15 minutes |
 
 Additional `tools/call` arguments such as `effort` or `config` are

@@ -233,7 +233,7 @@ const CLAUDE_ALLOW_MODELS_ENV = "MCP_AGENTS_CLAUDE_ALLOW_MODELS";
 const CLAUDE_DENY_MODELS_ENV = "MCP_AGENTS_CLAUDE_DENY_MODELS";
 const CLAUDE_FABLE_MODEL = "claude-fable-5-2";
 // Default preference order. Keep credit-based Fable last.
-const CLAUDE_MODELS = ["claude-opus-5-5", "claude-sonnet-5-5", CLAUDE_FABLE_MODEL];
+const CLAUDE_MODELS = ["claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-5", CLAUDE_FABLE_MODEL];
 const DEFAULT_CLAUDE_EFFORT = "xhigh";
 const CLAUDE_QUOTA_DEFAULT_ERROR =
   "Claude: this model requires usage credits";
