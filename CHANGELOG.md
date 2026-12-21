@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.52.0] - 2026-12-21
+
+### Changed
+
+- `claude_code` and `claude-start` now default to Opus 5.6 (`claude-opus-5-6`).
+  Fable also uses Opus 5.6 on overload when permitted. The `opus` family
+  includes both versions, so existing `claude-opus-5-5` pins still work.
+  Use [Claude Code v2.1.354 or later](https://code.claude.com/docs/en/model-config#model-aliases)
+  for Opus 5.6.
+
 ## [0.51.0] - 2026-12-17
 
 ### Added
