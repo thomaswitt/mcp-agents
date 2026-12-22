@@ -32,6 +32,7 @@ every backend.
 - [Providers](#providers)
 - [Client configuration](#client-configuration)
 - [Provider reference](#provider-reference)
+  - [Daybreak Blue for authorized defensive work](#daybreak-blue-for-authorized-defensive-work)
 - [Development](#development)
 - [How it works](#how-it-works)
 - [License](#license)
@@ -668,6 +669,58 @@ Progress-only frames are dropped, and an approval request over the cap
 is refused, which interrupts its turn. Only a frame that cannot be attributed
 safely, or the answer to a dispatched mutation, still restarts the child.
 
+#### Daybreak Blue for authorized defensive work
+
+For tasks such as verifying an approved fix against a documented requirement,
+add a **separate** MCP server alongside your regular Codex entry. The flag
+selects a dedicated tool set for the whole process. Regular Codex calls keep
+their existing model, tools and initialization.
+
+```json
+{
+  "mcpServers": {
+    "daybreak": {
+      "command": "mcp-agents",
+      "args": ["--provider", "codex", "--codex-daybreak"],
+      "timeout": 7500000
+    }
+  }
+}
+```
+
+Use Codex CLI 0.179.0 or later with the built-in OpenAI provider and
+[Daybreak Blue access](https://help.openai.com/en/articles/20001607-using-daybreak-in-codex-cli).
+The server defaults to `gpt-6-sol`. An operator can select another eligible
+model with `--model`. For HTTP, use a separate listener and port.
+
+Call `codex-daybreak` to wait for the answer or `codex-daybreak-start` to
+get a job ID for `codex-status` and `codex-result`. Both accept the same
+arguments. Only `model_reasoning_effort` is optional.
+
+```json
+{
+  "cwd": "/absolute/path/to/your/project",
+  "prompt": "Verify that the approved logging change removes personal data from the examples in our redaction policy.",
+  "model_reasoning_effort": "high"
+}
+```
+
+Each call starts a fresh, ephemeral thread with the read-only sandbox and
+`approval_policy=never`. Its thread ID is for correlation only. Replies,
+forks, goals, native reviews and subagent opt-ins are unavailable. Job controls,
+interaction tools and `codex-peek` remain available. The read-only sandbox
+governs local commands. Review any external MCP tools configured by the
+operator or trusted project separately.
+
+Only this mode enables the experimental App Server capability required for
+Blue. It checks the signed-in model catalog before starting a thread, then
+checks the resolved session settings before sending the prompt. An ineligible
+model or incompatible session returns `codex_daybreak_unavailable`. The bridge
+never falls back to another program or retries a refusal. OpenAI still
+decides access for each turn. In `structuredContent.modelSettings`,
+`cyberAccessProgram.requested` is `daybreakBlue` and its status is
+`unreported` because App Server does not confirm the applied program.
+
 <details>
 <summary>Tool contracts and curated tools</summary>
 
@@ -814,6 +867,7 @@ session files in that case; restart the bridge to build a fresh private index.
 | App Server initialization | `300000` ms; blank uses the default; invalid warns and uses the default; `0` clamps to `1` ms | `MCP_AGENTS_CODEX_APP_INIT_TIMEOUT_MS` |
 | Progress detail | `detailed`; `minimal` keeps content-free command and file-change wording; blank uses the default; invalid warns and uses the default | `MCP_AGENTS_CODEX_PROGRESS` |
 | `--model <model>` | `gpt-6.3-astra` | — |
+| [`--codex-daybreak`](#daybreak-blue-for-authorized-defensive-work) | Off. Dedicated Blue mode defaults to `gpt-6-sol` | — |
 | `--model_reasoning_effort <effort>` | `xhigh` | — |
 | `--codex-workspace-network=true\|false` | `true` | `MCP_AGENTS_CODEX_WORKSPACE_NETWORK_ACCESS` |
 | `--codex-mcp-servers <names>` | none; comma-separated names of remote MCP servers to copy into isolated sessions ([details](#codex-app-server-backed-mcp)) | `MCP_AGENTS_CODEX_MCP_SERVERS` |

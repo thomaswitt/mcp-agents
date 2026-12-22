@@ -67,6 +67,8 @@ const DEFAULT_CLAUDE_JOB_TIMEOUT_MS = 7_200_000;
 const DEFAULT_CODEX_TIMEOUT_MS = 7_200_000;
 const CLI_VERSION_PROBE_TIMEOUT_MS = 3_000;
 const DEFAULT_CODEX_MODEL = "gpt-6.3-astra";
+const DEFAULT_DAYBREAK_MODEL = "gpt-6-sol";
+const DAYBREAK_PROGRAM = "daybreakBlue";
 const DEFAULT_CODEX_MODEL_REASONING_EFFORT = "xhigh";
 const DEFAULT_CODEX_SANDBOX_MODE = "workspace-write";
 const DEFAULT_CODEX_APPROVAL_POLICY = "never";
@@ -110,6 +112,7 @@ const DEFAULT_HTTP_RUNTIME_IDLE_TIMEOUT_MS = 600_000;
 // Matches the stdio transport's per-frame read buffer limit.
 const MAX_HTTP_REQUEST_BODY_BYTES = 10 * 1024 * 1024;
 const MINIMUM_CODEX_VERSION = "0.177.1";
+const MINIMUM_DAYBREAK_VERSION = "0.179.0";
 const CODEX_INTERACTION_TIMEOUT_MS = 10 * 60 * 1_000;
 const DEFAULT_CODEX_IDLE_TIMEOUT_MS = 600_000;
 // How long App Server gets to acknowledge a cancellation before the bridge
@@ -366,6 +369,16 @@ const CODEX_APP_TOOL_CONTRACTS = {
 };
 const CODEX_APP_TOOL_NAMES = Object.keys(CODEX_APP_TOOL_CONTRACTS);
 const CODEX_LOCAL_TOOL_NAMES = Object.keys(CODEX_LOCAL_TOOL_CONTRACTS);
+const DAYBREAK_CONTRACT = {
+  allowed: ["prompt", "cwd", CODEX_PER_SESSION_REASONING_EFFORT_ARG],
+  required: ["prompt", "cwd"],
+};
+const DAYBREAK_START_TOOLS = ["codex-daybreak", "codex-daybreak-start"];
+const DAYBREAK_TOOLS = [
+  ...DAYBREAK_START_TOOLS,
+  "codex-status", "codex-commentary", "codex-result", "codex-cancel",
+  "codex-peek", "codex-interactions", "codex-interaction-resolve",
+];
 const TERMINAL_CODEX_JOB_STATES = new Set(["completed", "failed", "canceled"]);
 const CLAUDE_EMPTY_OUTPUT_MAX_ATTEMPTS = 2;
 const CLAUDE_JOB_TOOL_NAMES = [
@@ -731,6 +744,9 @@ Options:
   --claude-deny-models <list>    Block Claude families or full IDs, even if allowed
                                  [env: ${CLAUDE_DENY_MODELS_ENV}]
   --model <model>                Codex model [default: ${DEFAULT_CODEX_MODEL}]
+  --codex-daybreak               Serve only dedicated read-only Daybreak Blue
+                                 tools for authorized defensive work (Codex
+                                 >= ${MINIMUM_DAYBREAK_VERSION}, OpenAI, default model: ${DEFAULT_DAYBREAK_MODEL})
   --model_reasoning_effort <e>   Codex reasoning effort [default: ${DEFAULT_CODEX_MODEL_REASONING_EFFORT}]
   --sandbox_mode <mode>          Codex sandbox mode: read-only, workspace-write,
                                  danger-full-access [default: ${DEFAULT_CODEX_SANDBOX_MODE}]
@@ -1081,11 +1097,11 @@ async function createHttpMcpHost({
  * Parse CLI flags from process.argv.
  * Handles commands, --help, --version, --provider, --transport, HTTP options,
  * --claude-allow-models, --claude-deny-models, --model, --model_reasoning_effort,
- * --sandbox_mode, --approval_policy, --codex-workspace-network,
+ * --sandbox_mode, --approval_policy, --codex-daybreak, --codex-workspace-network,
  * --codex-mcp-servers, --goal,
  * --codex_idle_timeout, --codex_cancel_grace, --codex_status_interval, browser
  * provider settings, --timeout, and unknown flags.
- * @returns {{ command: "serve"|"http-auth-headers"|"http-rollout"|"http-rollout-status", provider: string, transport: "stdio"|"http", httpSupervisor: boolean, httpPort: number, httpRuntimeIdleTimeoutMs: number, httpTokenFile?: string, claudeModelFilters: { allow?: string, deny?: string }, model?: string, modelReasoningEffort?: string, sandboxMode?: string, approvalPolicy?: string, codexWorkspaceNetworkAccess?: boolean, goal?: string, codexIdleTimeoutMs?: number, codexCancelGraceMs?: number, codexStatusIntervalMs?: number, codexStateRoot?: string, codexSessionRetentionDays?: number, codexMcpServers?: string, codexPlugins?: string, forwardHeaders?: string, browserLeaseCommand?: string, browserCommand?: string, browserIdleTimeoutMs?: number, browserViewport?: string, browserAppPort?: number, browserLogFile?: string, browserAllowedUrlPatterns?: string[], defaultTimeoutMs?: number }}
+ * @returns {{ command: "serve"|"http-auth-headers"|"http-rollout"|"http-rollout-status", provider: string, transport: "stdio"|"http", httpSupervisor: boolean, httpPort: number, httpRuntimeIdleTimeoutMs: number, httpTokenFile?: string, claudeModelFilters: { allow?: string, deny?: string }, model?: string, modelReasoningEffort?: string, sandboxMode?: string, approvalPolicy?: string, codexWorkspaceNetworkAccess?: boolean, codexDaybreak: boolean, goal?: string, codexIdleTimeoutMs?: number, codexCancelGraceMs?: number, codexStatusIntervalMs?: number, codexStateRoot?: string, codexSessionRetentionDays?: number, codexMcpServers?: string, codexPlugins?: string, forwardHeaders?: string, browserLeaseCommand?: string, browserCommand?: string, browserIdleTimeoutMs?: number, browserViewport?: string, browserAppPort?: number, browserLogFile?: string, browserAllowedUrlPatterns?: string[], defaultTimeoutMs?: number }}
  */
 function parseArgs() {
   const args = process.argv.slice(2);
@@ -1106,6 +1122,7 @@ function parseArgs() {
   let sandboxMode;
   let approvalPolicy;
   let codexWorkspaceNetworkAccess;
+  let codexDaybreak = false;
   let goal;
   let codexIdleTimeoutMs;
   let codexCancelGraceMs;
@@ -1266,6 +1283,9 @@ function parseArgs() {
           process.exit(1);
         }
         approvalPolicy = args[++i];
+        break;
+      case "--codex-daybreak":
+        codexDaybreak = true;
         break;
       case "--codex-workspace-network":
         if (i + 1 >= args.length) {
@@ -1519,6 +1539,16 @@ function parseArgs() {
     writeStderr("error: Claude model filters are only supported by --provider claude\n");
     process.exit(1);
   }
+  if (codexDaybreak && provider !== "codex") {
+    writeStderr("error: --codex-daybreak is only supported by --provider codex\n");
+    process.exit(1);
+  }
+  if (codexDaybreak && (goal !== undefined ||
+      (sandboxMode !== undefined && sandboxMode !== "read-only") ||
+      (approvalPolicy !== undefined && approvalPolicy !== "never"))) {
+    writeStderr("error: --codex-daybreak requires read-only sandbox, never approval and no goal\n");
+    process.exit(1);
+  }
   if (provider !== "codex" && codexStateRoot !== undefined) {
     writeStderr(
       "error: --codex-state-root is only supported by --provider codex\n",
@@ -1589,6 +1619,7 @@ function parseArgs() {
     sandboxMode,
     approvalPolicy,
     codexWorkspaceNetworkAccess,
+    codexDaybreak,
     goal,
     codexIdleTimeoutMs,
     codexCancelGraceMs,
@@ -4190,10 +4221,11 @@ function readCodexBinaryVersion() {
 /**
  * Compare against the minimum stable release, excluding its prereleases.
  * @param {string} version
+ * @param {string} minimumVersion
  * @returns {boolean}
  */
-function codexVersionSupported(version) {
-  const minimum = MINIMUM_CODEX_VERSION.split(".").map(Number);
+function codexVersionSupported(version, minimumVersion) {
+  const minimum = minimumVersion.split(".").map(Number);
   const [core, prerelease] = version.split("-");
   const parts = core.split(".").map(Number);
   for (const [i, required] of minimum.entries()) {
@@ -4520,6 +4552,28 @@ const CODEX_REVIEW_TARGET_SCHEMA = {
 };
 
 function codexToolPresentation(toolName) {
+  if (DAYBREAK_START_TOOLS.includes(toolName)) {
+    const background = toolName === "codex-daybreak-start";
+    return {
+      description:
+        "Request Daybreak Blue for authorized defensive work in a fresh, ephemeral, " +
+        "read-only Codex session. Use only with the owner's permission. " +
+        (background ? "Returns a job ID for codex-status and codex-result." : "Waits for the final answer."),
+      inputSchema: {
+        type: "object",
+        properties: {
+          prompt: { type: "string", minLength: 1, description: "Authorized defensive task and scope." },
+          cwd: { type: "string", description: "Absolute working directory for this task." },
+          [CODEX_PER_SESSION_REASONING_EFFORT_ARG]: {
+            type: "string",
+            enum: [...CODEX_PER_SESSION_REASONING_EFFORTS],
+          },
+        },
+        required: [...DAYBREAK_CONTRACT.required],
+        additionalProperties: false,
+      },
+    };
+  }
   if (toolName === "codex") {
     return {
       description:
@@ -4922,8 +4976,10 @@ function codexToolPresentation(toolName) {
 function validateCodexToolCallMessage(msg) {
   if (!msg || typeof msg !== "object" || msg.method !== "tools/call") return undefined;
   const toolName = msg.params?.name;
-  const contract = CODEX_TOOL_CONTRACTS[toolName] ?? CODEX_JOB_TOOL_CONTRACTS[toolName] ??
-    CODEX_LOCAL_TOOL_CONTRACTS[toolName] ?? CODEX_APP_TOOL_CONTRACTS[toolName];
+  const contract = DAYBREAK_START_TOOLS.includes(toolName)
+    ? DAYBREAK_CONTRACT
+    : CODEX_TOOL_CONTRACTS[toolName] ?? CODEX_JOB_TOOL_CONTRACTS[toolName] ??
+      CODEX_LOCAL_TOOL_CONTRACTS[toolName] ?? CODEX_APP_TOOL_CONTRACTS[toolName];
   if (!contract) return undefined;
   const args = msg.params?.arguments;
   if (!args || typeof args !== "object" || Array.isArray(args)) {
@@ -4949,6 +5005,8 @@ function validateCodexToolCallMessage(msg) {
   }
   if (Object.hasOwn(args, "prompt") && typeof args.prompt !== "string") {
     issues.push({ argument: "prompt", problem: "must be a string" });
+  } else if (contract === DAYBREAK_CONTRACT && args.prompt?.trim() === "") {
+    issues.push({ argument: "prompt", problem: "must not be blank" });
   }
   if (Object.hasOwn(args, "cwd")) {
     if (typeof args.cwd !== "string") {
@@ -7377,10 +7435,11 @@ function createOversizeFrameScanner() {
  * Create the project-scoped Codex runtime independently from its MCP transport.
  * App Server request IDs, raw events, reasoning items, and private storage paths
  * never cross the outer MCP boundary.
- * @param {{ projectCwd?: string, model?: string, modelReasoningEffort?: string, sandboxMode?: string, approvalPolicy?: string, workspaceNetworkAccess?: boolean, idleTimeoutMs?: number, cancelGraceOverrideMs?: number, statusIntervalOverrideMs?: number, hardTimeoutMs?: number, goal?: string, stateRoot?: string, sessionRetentionDays?: number, codexMcpServers?: string[], codexPlugins?: string[], forwardHeaders?: { name: string, prefix: boolean }[] }} opts
+ * @param {{ projectCwd?: string, codexDaybreak?: boolean, model?: string, modelReasoningEffort?: string, sandboxMode?: string, approvalPolicy?: string, workspaceNetworkAccess?: boolean, idleTimeoutMs?: number, cancelGraceOverrideMs?: number, statusIntervalOverrideMs?: number, hardTimeoutMs?: number, goal?: string, stateRoot?: string, sessionRetentionDays?: number, codexMcpServers?: string[], codexPlugins?: string[], forwardHeaders?: { name: string, prefix: boolean }[] }} opts
  */
 async function createCodexRuntime({
   projectCwd = STARTUP_CWD,
+  codexDaybreak = false,
   model,
   modelReasoningEffort,
   sandboxMode,
@@ -7398,10 +7457,10 @@ async function createCodexRuntime({
   forwardHeaders = [],
   confineWorkspaceToProject = false,
 }) {
-  const resolvedModel = model || DEFAULT_CODEX_MODEL;
+  const resolvedModel = model || (codexDaybreak ? DEFAULT_DAYBREAK_MODEL : DEFAULT_CODEX_MODEL);
   const resolvedEffort = modelReasoningEffort ||
     DEFAULT_CODEX_MODEL_REASONING_EFFORT;
-  const resolvedSandbox = sandboxMode || DEFAULT_CODEX_SANDBOX_MODE;
+  const resolvedSandbox = codexDaybreak ? "read-only" : sandboxMode || DEFAULT_CODEX_SANDBOX_MODE;
   const resolvedApproval = approvalPolicy || DEFAULT_CODEX_APPROVAL_POLICY;
   const resolvedNetwork = workspaceNetworkAccess ??
     DEFAULT_CODEX_WORKSPACE_NETWORK_ACCESS;
@@ -7483,8 +7542,9 @@ async function createCodexRuntime({
   }
   let forwardHeadersLogged = false;
   const codexVersion = readCodexBinaryVersion();
+  const minimumVersion = codexDaybreak ? MINIMUM_DAYBREAK_VERSION : MINIMUM_CODEX_VERSION;
   const versionText = codexVersion ?? "unknown";
-  const durableGoalsSupported = process.platform !== "win32";
+  const durableGoalsSupported = !codexDaybreak && process.platform !== "win32";
   const bridgeId = randomUUID();
   const interactionStateCodec = createRequestStateCodec({
     key: randomBytes(32),
@@ -7517,7 +7577,7 @@ async function createCodexRuntime({
     .digest("hex");
 
   const envRetention = process.env[CODEX_SESSION_RETENTION_DAYS_ENV];
-  let resolvedRetentionDays = sessionRetentionDays;
+  let resolvedRetentionDays = codexDaybreak ? 0 : sessionRetentionDays;
   if (resolvedRetentionDays === undefined && envRetention !== undefined) {
     const parsed = Number(envRetention);
     if (!Number.isInteger(parsed) || parsed < 0) {
@@ -7561,7 +7621,7 @@ async function createCodexRuntime({
 
   const durableRoot = join(
     canonicalStateBase,
-    "projects",
+    codexDaybreak ? "daybreak" : "projects",
     projectHash,
     "v1",
   );
@@ -7575,10 +7635,7 @@ async function createCodexRuntime({
   const bridgeDir = join(durableBridges, bridgeId);
   for (const dir of [
     durableRoot,
-    durableSessions,
-    durableArchivedSessions,
-    durableWriterLocks,
-    durableGoals,
+    ...(codexDaybreak ? [] : [durableSessions, durableArchivedSessions, durableWriterLocks, durableGoals]),
     durableLeases,
     durableBridges,
     durableRuntime,
@@ -8848,7 +8905,8 @@ async function createCodexRuntime({
         `reported_model=${model.reported ?? "none"}, model_status=${model.status}, ` +
         `requested_effort=${reasoningEffort.requested ?? "none"}, ` +
         `reported_effort=${reasoningEffort.reported ?? "none"}, ` +
-        `effort_status=${reasoningEffort.status})`,
+        `effort_status=${reasoningEffort.status}` +
+        (codexDaybreak ? `, requested_cyber_access_program=${DAYBREAK_PROGRAM}` : "") + ")",
     );
     scheduleProgress(turn, { action: "turn started" });
     // The call was canceled while turn/start was in flight, but Codex started
@@ -8936,15 +8994,17 @@ async function createCodexRuntime({
     }
     holdThread(generationState, threadId);
     if (threadInUse(threadId) || generationState.nativeActive.has(threadId)) return;
-    let active;
+    let active = false;
     try {
-      const result = await requestApp(
-        generationState,
-        "thread/goal/get",
-        { threadId },
-        CODEX_THREAD_RELEASE_TIMEOUT_MS,
-      );
-      active = result?.goal?.status === "active";
+      if (!codexDaybreak) {
+        const result = await requestApp(
+          generationState,
+          "thread/goal/get",
+          { threadId },
+          CODEX_THREAD_RELEASE_TIMEOUT_MS,
+        );
+        active = result?.goal?.status === "active";
+      }
     } catch (err) {
       // Unreadable goals stay held; the idle grace still releases them.
       active = noGoalError(err) ? false : undefined;
@@ -9793,6 +9853,9 @@ async function createCodexRuntime({
     } catch (err) {
       throw appError("codex_app_server_unavailable", err.message);
     }
+    if (codexDaybreak && modelProvider && (modelProvider.id !== "openai" || modelProvider.table)) {
+      throw appError("codex_daybreak_unavailable", "Daybreak Blue requires the built-in OpenAI provider");
+    }
     const homesRoot = prepareIsolatedCodexHomesRoot(durableRuntime);
     let swept = 0;
     try {
@@ -9838,11 +9901,13 @@ async function createCodexRuntime({
         { encoding: "utf8", mode: 0o600 },
       );
     }
-    for (const [name, target] of [
-      ["sessions", durableSessions],
-      ["archived_sessions", durableArchivedSessions],
-      ["thread-writer-locks", durableWriterLocks],
-    ]) symlinkSync(target, join(codexHome, name), "dir");
+    if (!codexDaybreak) {
+      for (const [name, target] of [
+        ["sessions", durableSessions],
+        ["archived_sessions", durableArchivedSessions],
+        ["thread-writer-locks", durableWriterLocks],
+      ]) symlinkSync(target, join(codexHome, name), "dir");
+    }
     if (durableGoalsSupported) {
       for (const name of durableGoalFiles) {
         symlinkSync(join(durableGoals, name), join(sqliteHome, name), "file");
@@ -9888,10 +9953,10 @@ async function createCodexRuntime({
         "Codex App Server adapter could not determine the installed Codex version",
       );
     }
-    if (!codexVersionSupported(codexVersion)) {
+    if (!codexVersionSupported(codexVersion, minimumVersion)) {
       throw appError(
         "codex_app_server_incompatible",
-        `Codex App Server adapter requires Codex >= ${MINIMUM_CODEX_VERSION}; found ${versionText}`,
+        `Codex App Server adapter requires Codex >= ${minimumVersion}; found ${versionText}`,
       );
     }
     const generation = ++appGeneration;
@@ -10007,7 +10072,10 @@ async function createCodexRuntime({
       initialized = await requestApp(generationState, "initialize", {
         clientInfo: { name: "mcp-agents", title: "mcp-agents", version: VERSION },
         // The wrapper ignores the cumulative turn diff, which has no size cap.
-        capabilities: { optOutNotificationMethods: ["turn/diff/updated"] },
+        capabilities: {
+          optOutNotificationMethods: ["turn/diff/updated"],
+          ...(codexDaybreak ? { experimentalApi: true } : {}),
+        },
       }, appInitTimeoutMs);
       if (
         !initialized || typeof initialized !== "object" ||
@@ -10043,7 +10111,7 @@ async function createCodexRuntime({
     logErr(
       `[mcp-agents] Codex App Server generation ${generation} ready ` +
         `(codex=${versionText}, app=${initialized?.userAgent ?? "unknown"}, ` +
-        `durable_sessions=true, goals=${durableGoalsSupported ? "durable" : "disabled"})`,
+        `durable_sessions=${!codexDaybreak}, goals=${durableGoalsSupported ? "durable" : "disabled"})`,
     );
     scheduleRetention(generationState);
     return generationState;
@@ -10252,6 +10320,33 @@ async function createCodexRuntime({
     }
     return config;
   };
+  // Eligibility belongs to this provider and login. Check each fresh request
+  // before opening a thread, even when the generation has served earlier calls.
+  const requireDaybreak = async (generationState, callContext) => {
+    let cursor;
+    const seen = new Set();
+    do {
+      const page = await requestApp(generationState, "model/list", {
+        modelProvider: "openai", includeHidden: true, limit: 100, cursor,
+      }, 30_000, callContext);
+      if (!Array.isArray(page?.data)) break;
+      const model = page.data.find((entry) => entry?.id === resolvedModel);
+      if (model) {
+        const programs = model.availableAccessPrograms;
+        if (Array.isArray(programs?.cyber) && programs.cyber.includes(DAYBREAK_PROGRAM) &&
+            ["available", "default"].includes(programs.daybreakAvailability ?? "default")) return;
+        break;
+      }
+      cursor = page.nextCursor;
+      if (typeof cursor !== "string" || seen.has(cursor)) break;
+      seen.add(cursor);
+    } while (cursor && seen.size < 100);
+    throw appError(
+      "codex_daybreak_unavailable",
+      `Daybreak Blue is unavailable for ${resolvedModel} with the current Codex login. ` +
+        "Check model eligibility and Daybreak access. No turn was started.",
+    );
+  };
   // What this call asked for next to what Codex's own thread/start or
   // thread/resume answer says the session runs with. That answer is session
   // configuration, not per-turn telemetry: "confirmed" means only that the two
@@ -10272,6 +10367,8 @@ async function createCodexRuntime({
       reportedBy,
       model: field(requested?.model, response?.model),
       reasoningEffort: field(requested?.reasoningEffort, response?.reasoningEffort),
+      // App Server accepts a turn selection but does not attest its application.
+      ...(codexDaybreak ? { cyberAccessProgram: field(DAYBREAK_PROGRAM, null) } : {}),
     };
   };
   const awaitTurn = async (turn, signal, onDetach) => {
@@ -10345,10 +10442,11 @@ async function createCodexRuntime({
     if (codexAuthInvalidated) throw appError(CODEX_AUTH_FAILURE_CODE, codexAuthFailureMessage());
     const signal = backgroundJob ? undefined : ctx.mcpReq.signal;
     const deadlineAt = backgroundJob?.deadlineAt ?? Date.now() + resolvedHardMs;
+    const tool = codexDaybreak ? "codex-daybreak" : reply ? "codex-reply" : "codex";
     let threadId = args.threadId;
     let workspace = reply ? lookupThreadWorkspace(threadId) : {
       cwd: args.cwd,
-      sandbox: args.sandbox,
+      sandbox: codexDaybreak ? resolvedSandbox : args.sandbox,
     };
     assertWorkspaceOutsideState(workspace?.cwd);
     assertWorkspaceInsideProject(workspace?.cwd);
@@ -10364,7 +10462,7 @@ async function createCodexRuntime({
       sandbox: workspace?.sandbox,
       requestId: backgroundJob ? undefined : idKey(ctx.mcpReq.id),
       jobId: backgroundJob?.jobId,
-      tool: reply ? "codex-reply" : "codex",
+      tool,
       cwdInferred: Boolean(reply && workspace?.cwd),
       deadlineAt,
     });
@@ -10402,16 +10500,18 @@ async function createCodexRuntime({
           { signal, deadlineAt },
         );
       } else {
+        if (codexDaybreak) await requireDaybreak(generationState, { signal, deadlineAt });
         const started = await requestApp(
           generationState,
           "thread/start",
           {
             model: args.model ?? resolvedModel,
+            ...(codexDaybreak ? { modelProvider: "openai" } : {}),
             cwd: args.cwd,
-            sandbox: args.sandbox,
+            sandbox: workspace.sandbox,
             approvalPolicy: resolvedApproval,
             config: threadStartConfig(args, generationState, forwarded),
-            ephemeral: false,
+            ephemeral: codexDaybreak,
           },
           appMutationTimeoutMs,
           mutationOptions(provisional, { signal, deadlineAt }),
@@ -10426,6 +10526,14 @@ async function createCodexRuntime({
         }, started);
         threadSubscribed = true;
         holdThread(generationState, threadId);
+        if (codexDaybreak && (started.model !== resolvedModel || started.modelProvider !== "openai" ||
+            started.thread.ephemeral !== true || started.sandbox?.type !== "readOnly" ||
+            started.approvalPolicy !== "never")) {
+          throw appError(
+            "codex_daybreak_unavailable",
+            "Codex did not confirm the requested Daybreak model, provider or read-only session settings. No turn was started.",
+          );
+        }
         // Canceled while thread/start was in flight: no turn ran on the new
         // thread, so it is released like any idle one, never subagent-tagged.
         if (signal?.aborted) {
@@ -10436,7 +10544,7 @@ async function createCodexRuntime({
         }
         if (args.allow_subagents === true) generationState.subagentThreads.add(threadId);
         updateProvisionalTurn(provisional, { threadId });
-        rememberThreadWorkspace(threadId, args.cwd, args.sandbox);
+        if (!codexDaybreak) rememberThreadWorkspace(threadId, args.cwd, args.sandbox);
         releaseLease = acquireThreadLease(threadId, "turn");
         await applyNativeGoal(
           generationState,
@@ -10454,6 +10562,7 @@ async function createCodexRuntime({
           threadId,
           input: [{ type: "text", text: args.prompt }],
           effort: reply ? undefined : (args.model_reasoning_effort ?? resolvedEffort),
+          ...(codexDaybreak ? { cyberAccessProgram: DAYBREAK_PROGRAM } : {}),
         },
         appMutationTimeoutMs,
         mutationOptions(provisional, { signal, deadlineAt }),
@@ -10480,7 +10589,7 @@ async function createCodexRuntime({
         mcpContext: backgroundJob ? undefined : ctx,
         canElicit: backgroundJob ? false : supportsFormElicitation(ctx),
         releaseLease,
-        tool: reply ? "codex-reply" : "codex",
+        tool,
         modelSettings,
         cancelRequested: Boolean(signal?.aborted),
         cwdInferred: Boolean(reply && workspace?.cwd),
@@ -10960,6 +11069,14 @@ async function createCodexRuntime({
   };
 
   const buildCodexMcpServer = (era) => {
+    // Keep discovery and dispatch on the same allowlist. In particular a
+    // dedicated server must never resume a regular thread or start a goal.
+    const toolNames = codexDaybreak ? DAYBREAK_TOOLS : [
+      ...Object.keys(CODEX_TOOL_CONTRACTS),
+      ...CODEX_JOB_TOOL_NAMES,
+      ...CODEX_LOCAL_TOOL_NAMES,
+      ...CODEX_APP_TOOL_NAMES,
+    ];
     const server = new Server(
       { name: "mcp-agents", version: VERSION },
       {
@@ -10981,12 +11098,7 @@ async function createCodexRuntime({
           description: "Connectivity test. Returns pong without starting Codex.",
           inputSchema: { type: "object", properties: {}, additionalProperties: false },
         },
-        ...[
-          ...Object.keys(CODEX_TOOL_CONTRACTS),
-          ...CODEX_JOB_TOOL_NAMES,
-          ...CODEX_LOCAL_TOOL_NAMES,
-          ...CODEX_APP_TOOL_NAMES,
-        ].map((name) => ({ name, ...codexToolPresentation(name) })),
+        ...toolNames.map((name) => ({ name, ...codexToolPresentation(name) })),
       ],
     })));
     server.setRequestHandler(
@@ -11006,6 +11118,9 @@ async function createCodexRuntime({
     server.setRequestHandler("tools/call", withRuntimeActivity(async ({ params }, ctx) => {
     requestServers.set(ctx, server);
     if (params.name === "ping") return toolResult("pong");
+    if (!toolNames.includes(params.name)) {
+      return errorResult("unknown_tool", `Unknown tool: ${params.name}`);
+    }
     const message = {
       method: "tools/call",
       params: { name: params.name, arguments: params.arguments },
@@ -11039,7 +11154,7 @@ async function createCodexRuntime({
         const resumed = await resumeForegroundInteraction(params, ctx);
         return await foregroundToolResponse(params, resumed.outcome, resumed.turn);
       }
-      if (params.name === "codex") {
+      if (params.name === "codex" || params.name === "codex-daybreak") {
         return await foregroundToolResponse(params, await runTurn(args, ctx, { forwarded }));
       }
       if (params.name === "codex-reply") {
@@ -11048,7 +11163,9 @@ async function createCodexRuntime({
           await runTurn(args, ctx, { reply: true, forwarded }),
         );
       }
-      if (params.name === "codex-start") return await startBackground("initial", args, forwarded);
+      if (params.name === "codex-start" || params.name === "codex-daybreak-start") {
+        return await startBackground("initial", args, forwarded);
+      }
       if (params.name === "codex-reply-start") {
         return await startBackground("reply", args, forwarded);
       }
@@ -11676,7 +11793,8 @@ async function createCodexRuntime({
   return {
     canonicalProjectCwd,
     buildMcpServer: buildCodexMcpServer,
-    codexSupported: Boolean(codexVersion && codexVersionSupported(codexVersion)),
+    minimumVersion,
+    codexSupported: Boolean(codexVersion && codexVersionSupported(codexVersion, minimumVersion)),
     canEvict(draining = false) {
       // Native continuations can outlive the wrapper turn. Keep a worker
       // through goal checks, pending unsubscribes and the subagent idle grace.
@@ -11969,7 +12087,7 @@ async function runCodexHttpServer({
         );
         const runtime = await pool.acquire(projectRoot);
         if (projectRoot === probeRoot && !runtime.codexSupported) {
-          throw new Error(`The worker requires Codex >= ${MINIMUM_CODEX_VERSION}`);
+          throw new Error(`The worker requires Codex >= ${runtime.minimumVersion}`);
         }
         return runtime.buildMcpServer(era);
       },
@@ -12039,6 +12157,7 @@ async function main() {
     sandboxMode,
     approvalPolicy,
     codexWorkspaceNetworkAccess,
+    codexDaybreak,
     goal,
     codexIdleTimeoutMs,
     codexCancelGraceMs,
@@ -12108,6 +12227,7 @@ async function main() {
 
   if (providerName === "codex") {
     const codexOptions = {
+      codexDaybreak,
       model,
       modelReasoningEffort,
       sandboxMode,

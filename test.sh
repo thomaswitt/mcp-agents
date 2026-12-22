@@ -984,6 +984,12 @@ MCP_AGENTS_CLAUDE_ALLOW_MODELS="" test_cli_error "An empty Claude allowlist fail
 test_cli_error "--model_reasoning_effort without value"    "--model_reasoning_effort"   "requires a value"
 test_cli_error "--sandbox_mode without value"              "--sandbox_mode"             "requires a value"
 test_cli_error "--approval_policy without value"           "--approval_policy"          "requires a value"
+test_cli_flag "--help shows Daybreak opt-in" "--help" "--codex-daybreak"
+test_cli_error "Daybreak requires Codex" "--provider gemini --codex-daybreak" "only supported by --provider codex"
+for option in "--goal continue" "--sandbox_mode workspace-write" "--approval_policy on-request"; do
+  test_cli_error "Daybreak rejects $option" "--provider codex --codex-daybreak $option" \
+    "requires read-only sandbox, never approval and no goal"
+done
 test_cli_error "--codex-workspace-network without value"    "--codex-workspace-network"   "requires a value"
 test_cli_error "--codex-workspace-network invalid value"    "--codex-workspace-network maybe" "must be true or false"
 test_cli_error "--codex-workspace-network invalid inline"   "--codex-workspace-network=maybe" "must be true or false"
@@ -3589,23 +3595,42 @@ function onMessage(message) {
       break;
     case "initialized":
       break;
+    case "model/list": {
+      const eligible = { cyber: ["standard", "daybreakBlue"], daybreakAvailability: "available" };
+      if (mode === "daybreak-http") delete eligible.daybreakAvailability;
+      const standard = { cyber: ["standard"], daybreakAvailability: "unavailableForModel" };
+      const model = (id, availableAccessPrograms) => ({ id, model: id, availableAccessPrograms });
+      const firstPage = mode === "daybreak" && !message.params.cursor;
+      respond(message.id, {
+        data: firstPage ? [model("gpt-6.3-astra", standard)] : [
+          model("gpt-6-sol", mode === "daybreak-unavailable" ? standard : eligible),
+          model("gpt-6-luna", { ...eligible, daybreakAvailability: "default" }),
+        ],
+        nextCursor: firstPage ? "blue-page" : null,
+      });
+      break;
+    }
     case "thread/start": {
       const id = ["die-first", "early-die-first"].includes(mode)
         ? `thread-${spawnOrdinal}`
         : `thread-${++threadCounter}`;
       const value = thread(id);
-      fs.mkdirSync(`${process.env.CODEX_HOME}/sessions/stub`, { recursive: true });
-      fs.writeFileSync(
-        `${process.env.CODEX_HOME}/sessions/stub/${id}.jsonl`,
-        `${JSON.stringify({ threadId: id, cwd: workspace })}\n`,
-      );
+      if (message.params.ephemeral) {
+        value.ephemeral = mode !== "daybreak-persistent";
+      } else {
+        fs.mkdirSync(`${process.env.CODEX_HOME}/sessions/stub`, { recursive: true });
+        fs.writeFileSync(
+          `${process.env.CODEX_HOME}/sessions/stub/${id}.jsonl`,
+          `${JSON.stringify({ threadId: id, cwd: workspace })}\n`,
+        );
+      }
       const finishStart = () => {
         respond(message.id, {
           thread: value,
-          model: mode === "model-mismatch"
+          model: mode === "model-mismatch" || mode === "daybreak-mismatch"
             ? "gpt-5.6-terra"
             : message.params.model || "gpt-6.3-astra",
-          modelProvider: "openai",
+          modelProvider: mode === "daybreak-provider" ? "custom" : "openai",
           // Real Codex answers with the session's resolved effort.
           ...(mode === "effort-unreported" ? {} : {
             reasoningEffort: mode === "effort-mismatch"
@@ -3613,9 +3638,11 @@ function onMessage(message) {
               : message.params.config?.model_reasoning_effort ?? null,
           }),
           cwd: message.params.cwd,
-          approvalPolicy: message.params.approvalPolicy || "never",
+          approvalPolicy: mode === "daybreak-approval" ? "on-request" : message.params.approvalPolicy || "never",
           approvalsReviewer: "user",
-          sandbox: message.params.sandbox || { type: "readOnly" },
+          sandbox: message.params.ephemeral
+            ? { type: mode === "daybreak-writable" ? "workspaceWrite" : "readOnly" }
+            : message.params.sandbox || { type: "readOnly" },
         });
         notify("thread/started", { thread: value });
       };
@@ -3680,6 +3707,10 @@ function onMessage(message) {
       });
       break;
     case "turn/start":
+      if (mode === "daybreak-denied") {
+        send({ id: message.id, error: { code: -32600, message: "Daybreak access denied" } });
+        break;
+      }
       if (mode === "turn-start-error" && !turnStartFailed) {
         turnStartFailed = true;
         send({ id: message.id, error: { code: -32000, message: "turn start exploded" } });
@@ -4005,9 +4036,10 @@ const child = spawn("node", ["server.js", "--provider", "codex", ...rawServerArg
       "version-old": "codex-cli 0.177.0",
       "version-prerelease": "codex-cli 0.177.1-alpha.1",
       "version-unknown": "codex-cli unknown",
+      "daybreak-old": "codex-cli 0.178.0",
       "goal-default-newer": "codex-cli 0.178.0",
       "retention-newer": "codex-cli 1.0.0",
-    }[scenario] ?? "codex-cli 0.177.1",
+    }[scenario] ?? (scenario.startsWith("daybreak") ? "codex-cli 0.179.0" : "codex-cli 0.177.1"),
     ...(["init-timeout-first", "init-reject-first"].includes(scenario)
       ? { MCP_AGENTS_CODEX_APP_INIT_TIMEOUT_MS: "750" }
       : {}),
@@ -4223,6 +4255,7 @@ const initialArgs = (prompt = "hello") => ({
   model: "gpt-6.3-astra",
   model_reasoning_effort: "high",
 });
+const daybreakArgs = { prompt: "hello", cwd: `${stubDir}/workspace`, model_reasoning_effort: "high" };
 const unsubscribesNow = (threadId) => {
   const file = `${stubDir}/app-stdin.jsonl`;
   if (!fs.existsSync(file)) return 0;
@@ -4243,6 +4276,26 @@ try {
     data.resources = await request("resources/list");
     data.templates = await request("resources/templates/list");
     data.prompts = await request("prompts/list");
+  } else if (scenario === "daybreak-contract") {
+    await mcpInitialize();
+    data.tools = await request("tools/list");
+    data.ordinary = await call("codex", initialArgs());
+    data.reply = await call("codex-reply", { threadId: "thread-1", prompt: "continue" });
+    data.invalid = [];
+    for (const extra of [
+      { sandbox: "workspace-write" }, { model: "gpt-6.3-astra" }, { goal: "continue" },
+      { allow_subagents: true }, { cyberAccessProgram: "standard" }, { prompt: " " }, { cwd: "relative" },
+    ]) {
+      data.invalid.push(await call("codex-daybreak", { ...daybreakArgs, ...extra }));
+    }
+    data.invalid.push(await call("codex-daybreak-start", { ...daybreakArgs, sandbox: "read-only" }));
+  } else if (scenario.startsWith("daybreak") && scenario !== "daybreak-job") {
+    if (scenario === "daybreak-custom") {
+      fs.writeFileSync(`${stubDir}/real-codex-home/config.toml`,
+        'model_provider = "p"\n[model_providers.p]\nbase_url = "https://example.test/v1"\n');
+    }
+    await mcpInitialize();
+    data.call = await call("codex-daybreak", daybreakArgs);
   } else if (scenario.startsWith("version-")) {
     await mcpInitialize();
     data.tools = await request("tools/list");
@@ -5439,9 +5492,11 @@ try {
     data.pendingResult = await call("codex-result", { jobId, offset: 0 });
     data.capacity = await call("codex-start", initialArgs("excess background job"));
     data.cancel = await call("codex-cancel", { jobId });
-  } else if (scenario === "job") {
+  } else if (scenario === "job" || scenario === "daybreak-job") {
     await mcpInitialize();
-    data.started = await call("codex-start", initialArgs("background"));
+    data.started = scenario === "daybreak-job"
+      ? await call("codex-daybreak-start", daybreakArgs)
+      : await call("codex-start", initialArgs("background"));
     await sleep(120);
     const jobId = data.started.result?.structuredContent?.jobId;
     data.status = await call("codex-status", { jobId, cursor: 0, wait_ms: 500 });
@@ -5732,6 +5787,8 @@ try {
     }
   } else if (scenario === "invalid") {
     await mcpInitialize();
+    data.daybreak = await call("codex-daybreak", daybreakArgs);
+    data.daybreakStart = await call("codex-daybreak-start", daybreakArgs);
     data.invalid = await call("codex", { prompt: "missing controls" });
     data.oldModel = await call("codex-start", { ...initialArgs(), model: "gpt-6.2-astra" });
     data.badGoal = await call("codex-goal-set", { threadId: "thread-goal" });
@@ -5883,6 +5940,7 @@ const child = spawn(process.execPath, [
   "--transport", "http",
   "--http-port", String(port),
   ...(rollout ? ["--http-supervisor"] : ["--http-token-file", tokenFile]),
+  ...(scenario === "daybreak" ? ["--codex-daybreak"] : []),
   "--http-runtime-idle-timeout", rollout ? "0" : scenario === "pool" ? "10" : "0.15",
   "--codex-state-root", `${testDir}/state/mcp-agents/codex`,
   ...(scenario === "foreground-question" || rollout ? ["--approval_policy", "on-request"] : []),
@@ -5899,9 +5957,10 @@ const child = spawn(process.execPath, [
       ? "park"
       : scenario === "post-terminal-grace" ? "delayed"
       : scenario === "uncertain-eviction" ? "die-first"
+      : scenario === "daybreak" ? "daybreak-http"
       : scenario === "foreground-question" || rollout ? "question" : "normal",
     MCP_STUB_APP_WORKSPACE: `${testDir}/project-a`,
-    MCP_STUB_CODEX_VERSION: "codex-cli 0.177.1",
+    MCP_STUB_CODEX_VERSION: scenario === "daybreak" ? "codex-cli 0.179.0" : "codex-cli 0.177.1",
   },
 });
 appendFileSync(process.env.MCP_AGENTS_TEST_CHILD_REGISTRY, `${child.pid}\n`);
@@ -6175,6 +6234,23 @@ try {
     assert.ok([0, 143].includes(child.exitCode), stderr);
     assert.throws(() => process.kill(current.pid, 0), { code: "ESRCH" });
     control("http-rollout-status", serverDir, /cannot reach the HTTP supervisor/i);
+  } else if (scenario === "daybreak") {
+    const cwd = `${testDir}/project-a`;
+    const client = await openClient(cwd);
+    try {
+      const call = (path) => client.callTool({
+        name: "codex-daybreak", arguments: { cwd: path, prompt: "hello" },
+      });
+      const outside = await call(`${testDir}/project-b`);
+      assert.equal(outside.structuredContent?.code, "codex_workspace_outside_project");
+      for (let i = 0; i < 2; i++) assertToolText(await call(cwd), "APP_SERVER_OK");
+      const calls = readJsonl(`${testDir}/app-stdin.jsonl`);
+      assert.equal(calls.filter(({ method }) => method === "model/list").length, 2);
+      assert.deepEqual(calls.filter(({ method }) => method === "turn/start")
+        .map(({ params }) => params.cyberAccessProgram), ["daybreakBlue", "daybreakBlue"]);
+    } finally {
+      await client.close();
+    }
   } else if (scenario === "roots") {
     if (process.platform !== "win32") control("http-rollout", serverDir, /cannot reach the HTTP supervisor/i);
     const cases = [
@@ -8820,6 +8896,7 @@ test_codex_app_case "A rejected OpenAI-provider login keeps the codex login reme
   '(.data.first.result.structuredContent.code == "codex_auth_invalidated") and
    (.data.first.result.structuredContent.message | contains("codex login"))'
 
+test_codex_http_case "Daybreak HTTP confines the workspace and checks Blue on every call" "daybreak"
 test_codex_http_case "Codex HTTP rejects invalid project roots before MCP dispatch" \
   "roots"
 test_codex_http_case "Codex HTTP pools by canonical root and inherits trust across MCP eras" \
@@ -8961,6 +9038,7 @@ test_codex_app_case "A zero init-timeout environment value keeps the one-millise
 test_codex_app_case "Codex tools expose closed curated App Server contracts" \
   "schema" \
   '(.data.tools.result.tools | map({key:.name,value:.}) | from_entries) as $t |
+   ($t | keys | all(startswith("codex-daybreak") | not)) and
    ([$t[] | select(.name | startswith("codex")) |
       .inputSchema.additionalProperties == false] | all) and
    (($t.codex.inputSchema.required | sort) == ["cwd","prompt","sandbox"]) and
@@ -9008,7 +9086,83 @@ test_codex_app_case "Codex initial calls map to thread/start and turn/start" \
      (.sandbox == "read-only")) and
    ([.appRequests[] | select(.method == "turn/start")][0].params |
      (.threadId == "thread-1") and (.effort == "high") and
+     (has("cyberAccessProgram") | not) and
      (.input == [{type:"text",text:"hello"}]))'
+
+test_codex_app_case "Daybreak exposes only fresh calls and their lifecycle controls" \
+  "daybreak-contract" \
+  '(.data.tools.result.tools | map({key:.name,value:.inputSchema}) | from_entries) as $t |
+   ($t | keys == (["ping","codex-daybreak","codex-daybreak-start","codex-status",
+     "codex-commentary","codex-result","codex-cancel","codex-peek","codex-interactions",
+     "codex-interaction-resolve"] | sort)) and
+   ($t["codex-daybreak"] == $t["codex-daybreak-start"]) and
+   ($t["codex-daybreak"] | .additionalProperties == false and
+     (.properties | keys == ["cwd","model_reasoning_effort","prompt"]) and
+     (.required | sort == ["cwd","prompt"])) and
+   (all(.data.invalid[]; .error.code == -32602)) and
+   (all(.data.ordinary,.data.reply; .result.structuredContent.code == "unknown_tool")) and
+   (.appSpawns == [])' \
+  "--codex-daybreak"
+
+test_codex_app_case "Daybreak requires a compatible CLI before starting the child" \
+  "daybreak-old" \
+  '(.data.call.result.structuredContent.code == "codex_app_server_incompatible") and
+   (.data.call.result.structuredContent.message | contains("0.179.0")) and (.appSpawns == [])' \
+  "--codex-daybreak"
+
+test_codex_app_case "Daybreak verifies the selected model across pages and requests Blue once" \
+  "daybreak" \
+  '(.data.call.result.content[0].text == "APP_SERVER_OK") and
+   (.appSpawns[0].codexHome | contains("/codex/daybreak/")) and
+   (.appSpawns[0].storage | all(. == null)) and
+   (.data.call.result.structuredContent.modelSettings.cyberAccessProgram ==
+      {requested:"daybreakBlue",reported:null,status:"unreported"}) and
+   (.appRequests | map(select(.method == "initialize").params.capabilities.experimentalApi) == [true]) and
+   (.appRequests | map(select(.method == "model/list").params) |
+     (map(.cursor) == [null,"blue-page"]) and all(.includeHidden == true)) and
+   (.appRequests | map(select(.method == "thread/start").params) |
+     length == 1 and (.[0] | .model == "gpt-6-sol" and .modelProvider == "openai" and
+       .ephemeral == true and .sandbox == "read-only" and .approvalPolicy == "never")) and
+   (.appRequests | map(select(.method == "turn/start").params) |
+     length == 1 and (.[0] | .cyberAccessProgram == "daybreakBlue" and .effort == "high" and
+       .input == [{type:"text",text:"hello"}])) and
+   (all(.appRequests[]; (.method | startswith("thread/goal/") | not)))' \
+  "--codex-daybreak"
+
+test_codex_app_case "Daybreak jobs preserve the requested program and operator model" \
+  "daybreak-job" \
+  '(.data.result.result.structuredContent.text == "APP_SERVER_OK") and
+   (all(.data.started,.data.status,.data.result;
+     .result.structuredContent.modelSettings.cyberAccessProgram ==
+       {requested:"daybreakBlue",reported:null,status:"unreported"})) and
+   (.appRequests | map(select(.method == "thread/start").params.model) == ["gpt-6-luna"]) and
+   (.appRequests | map(select(.method == "turn/start").params.cyberAccessProgram) == ["daybreakBlue"])' \
+  "--codex-daybreak --model gpt-6-luna"
+
+test_codex_app_case "Daybreak refuses an ineligible model even if another supports Blue" \
+  "daybreak-unavailable" \
+  '(.data.call.result.structuredContent.code == "codex_daybreak_unavailable") and
+   (all(.appRequests[]; .method != "thread/start" and .method != "turn/start"))' \
+  "--codex-daybreak"
+
+test_codex_app_case "Daybreak rejects a custom provider before child startup" \
+  "daybreak-custom" \
+  '(.data.call.result.structuredContent.code == "codex_daybreak_unavailable") and (.appSpawns == [])' \
+  "--codex-daybreak"
+
+for scenario in daybreak-mismatch daybreak-provider daybreak-persistent daybreak-writable daybreak-approval; do
+  test_codex_app_case "Daybreak withholds the prompt on a changed session setting ($scenario)" \
+    "$scenario" \
+    '(.data.call.result.structuredContent.code == "codex_daybreak_unavailable") and
+     (.appRequests | map(.method) | index("thread/start") != null and index("turn/start") == null)' \
+    "--codex-daybreak"
+done
+
+test_codex_app_case "Daybreak never retries a rejected request or falls back to standard" \
+  "daybreak-denied" \
+  '(.data.call.result.isError == true) and
+   (.appRequests | map(select(.method == "turn/start").params.cyberAccessProgram) == ["daybreakBlue"])' \
+  "--codex-daybreak"
 
 test_codex_app_case "An unreported reasoning effort is never called confirmed" \
   "effort-unreported" \
@@ -9971,7 +10125,8 @@ test_codex_app_case "An unroutable oversized App Server frame still restarts the
 
 test_codex_app_case "Closed schemas reject invalid calls before App Server work" \
   "invalid" \
-  '(.data.invalid.error.code == -32602) and
+  '(all(.data.daybreak,.data.daybreakStart; .result.structuredContent.code == "unknown_tool")) and
+   (.data.invalid.error.code == -32602) and
    (.data.oldModel.error.code == -32602) and
    (.data.oldModel.error.data.issues | map(.argument) == ["model"]) and
    (.data.badGoal.error.code == -32602) and
