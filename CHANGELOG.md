@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.53.0] - 2026-12-22
+
+### Added
+
+- `--provider codex --codex-daybreak` serves dedicated `codex-daybreak` and
+  `codex-daybreak-start` tools for authorized defensive work with Daybreak Blue.
+  Each call checks model eligibility and requests a fresh read-only session.
+  Requires Codex CLI 0.179.0 or later and an eligible OpenAI login.
+
 ## [0.52.0] - 2026-12-21
 
 ### Changed
