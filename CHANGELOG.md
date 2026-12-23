@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.54.0] - 2026-12-23
+
+### Changed
+
+- `--provider gemini` now selects Gemini Neon (High) (`gemini-4-neon-high`)
+  explicitly in Antigravity CLI (`agy`). Override the default with `--model`
+  at startup or `model` on a single `gemini` call. Both accept `neon` as a
+  shortcut for the default model.
+
 ## [0.53.0] - 2026-12-22
 
 ### Added

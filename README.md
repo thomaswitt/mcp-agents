@@ -4,9 +4,9 @@
 
 ## TL;DR
 
-> ⚡ `mcp-agents` exposes Claude Code and Codex CLI as MCP tools, so either
-> agent can delegate work to the other, request a second opinion, or run an
-> independent review without custom glue for each CLI.
+> ⚡ `mcp-agents` exposes Claude Code, Codex CLI and Google Gemini as MCP tools.
+> Delegate work, request a second opinion or run an independent review from
+> your MCP client.
 
 **We support only the latest releases of Codex CLI and Google Chrome.**
 Keep Codex CLI up to date on the bridge host and Chrome on the browser host.
@@ -27,6 +27,7 @@ every backend.
 - [Quickstart](#quickstart)
   - [Claude Code calls Codex](#claude-code-calls-codex)
   - [Codex calls Claude Code](#codex-calls-claude-code)
+  - [Codex calls Google Gemini](#codex-calls-google-gemini)
 - [Transport modes](#transport-modes)
   - [Rolling upgrades for the Codex HTTP daemon](#rolling-upgrades-for-the-codex-http-daemon)
 - [Providers](#providers)
@@ -66,6 +67,8 @@ every backend.
 - For Codex → Claude Code, install
   [Claude Code](https://docs.anthropic.com/en/docs/claude-code), authenticate
   it and make it available on Codex's `PATH`.
+- For Google Gemini, install [Antigravity CLI](https://antigravity.google/docs/cli/reference/),
+  sign in with `agy login` and check available model IDs with `agy models`.
 - For the browser provider, run the latest Google Chrome on the browser host.
 
 Only configured providers need their corresponding CLI. The browser provider
@@ -155,6 +158,20 @@ To [restrict Claude models](#restricting-claude-models), add a filter to
 
 This quickstart uses the default client-managed stdio transport. The optional
 [shared HTTP mode](#shared-http-daemon) avoids one bridge process per client.
+
+### Codex calls Google Gemini
+
+Add the Gemini provider to `~/.codex/config.toml` and restart Codex.
+
+```toml
+[mcp_servers.gemini]
+command = "mcp-agents"
+args = ["--provider", "gemini"]
+tool_timeout_sec = 360
+```
+
+Ask Codex to call `gemini` with the prompt `/model` to check the selected
+model. The default is Gemini Neon (High).
 
 ## Transport modes
 
@@ -496,7 +513,7 @@ on the thread's model requests.
 
 | Provider | What it does | Under the hood |
 | --- | --- | --- |
-| `gemini` | Runs a Gemini-backed agent prompt | Google Antigravity CLI: `agy --sandbox -p <prompt>` |
+| `gemini` | Runs a Google Gemini prompt with Neon (High) by default | `agy --sandbox --model <model> -p <prompt>` |
 | `browser` | Proxies Chrome DevTools MCP to an operator-leased remote browser | `chrome-devtools-mcp --browserUrl <leased-loopback-CDP-url>` |
 
 The browser provider is an advanced operational capability, not part of the
@@ -1469,16 +1486,19 @@ shutdown, output limits, and the original deadline take precedence over retry.
 
 ### `gemini`: Antigravity prompt runner
 
-The `gemini` provider invokes Google's Gemini-backed Antigravity CLI, `agy`. It
-is intentionally a small blocking provider:
+The `gemini` tool runs a single blocking prompt through Google's Antigravity
+CLI (`agy`). Each call runs with `--sandbox` in a fresh temporary directory
+that the bridge removes afterwards. Include any relevant code in the prompt.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `prompt` | `string` | yes | Prompt sent to `agy` |
+| `model` | `string` | no | A `gemini-*` ID from `agy models` or the alias `neon` for `gemini-4-neon-high` |
 | `timeout_ms` | `integer` | no | Timeout in milliseconds; default 300,000 / 5 minutes |
 
-Additional arguments are ignored. `agy` always runs with `--sandbox`; there is
-no per-call sandbox toggle.
+The default is `gemini-4-neon-high`. To change it for a server, use
+`mcp-agents --provider gemini --model gemini-4-neon-low`. The per-call
+`model` takes precedence. The bridge ignores additional arguments.
 
 ### `browser`: advanced remote Chrome pass-through
 
@@ -1646,7 +1666,7 @@ have Claude Code call `codex-start`, poll `codex-status`, and read
 3. The selected provider registers its own tools:
    - Claude exposes one blocking tool plus one-shot review jobs.
    - Codex exposes a wrapper-owned MCP surface and lazily starts App Server.
-   - Antigravity exposes one blocking prompt tool.
+   - Gemini exposes one blocking prompt tool through Antigravity CLI.
    - Browser proxies a downstream Chrome DevTools MCP server.
 4. The client calls a tool with provider-specific arguments.
 5. The bridge normalizes lifecycle and results without leaking vendor protocols

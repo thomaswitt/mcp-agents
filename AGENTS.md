@@ -1,6 +1,6 @@
 # mcp-agents
 
-MCP server that wraps AI CLI tools (Claude Code, Gemini CLI, Codex CLI) as MCP tools for any MCP client.
+MCP server that wraps AI CLI tools (Claude Code, Antigravity CLI for Gemini, Codex CLI) as MCP tools for any MCP client.
 
 ## Architecture
 
@@ -21,7 +21,7 @@ node server.js --provider claude   # or: gemini, codex (default), browser
 # Tests (fast, no real CLI calls)
 SKIP_INTEGRATION=1 ./test.sh
 
-# Tests (full, calls real CLIs — requires claude/gemini/codex installed)
+# Tests (full, calls real CLIs — requires claude/agy/codex installed)
 ./test.sh
 
 # Verify CLI flags

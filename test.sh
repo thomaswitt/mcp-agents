@@ -191,13 +191,21 @@ if [ "${1:-}" = "--version" ]; then
 fi
 exit 1
 EOF
-  chmod +x "$tmpdir/bin/codex"
+  cat >"$tmpdir/bin/agy" <<'EOF'
+#!/usr/bin/env node
+import { writeFileSync } from "node:fs";
+if (process.argv[2] === "--version") { console.log("1.6.3"); process.exit(0); }
+writeFileSync(`${process.argv[1]}.called`, "");
+console.log(JSON.stringify({ cwd: process.cwd(), argv: process.argv.slice(2) }));
+EOF
+  chmod +x "$tmpdir/bin/codex" "$tmpdir/bin/agy"
   set +e
   MCP_AGENTS_TEST_STATE_ROOT="$tmpdir/state" \
   MCP_AGENTS_TEST_BIN_DIR="$tmpdir/bin" \
     "$TIMEOUT_CMD" 15 node --input-type=module - \
-      "$provider" "$expected_tool" >"$output_file" 2>&1 <<'EOF'
-import { appendFileSync } from "node:fs";
+      "$provider" "$expected_tool" "${4:-}" >"$output_file" 2>&1 <<'EOF'
+import assert from "node:assert/strict";
+import { appendFileSync, existsSync } from "node:fs";
 import { Client } from "@modelcontextprotocol/client";
 import {
   StdioClientTransport,
@@ -206,7 +214,9 @@ import {
 
 const provider = process.argv[2];
 const expectedTool = process.argv[3];
+const modelOverride = process.argv[4];
 const args = ["server.js", "--provider", provider];
+if (modelOverride) args.push("--model", modelOverride);
 if (provider === "codex") {
   args.push("--codex-state-root", process.env.MCP_AGENTS_TEST_STATE_ROOT);
 }
@@ -226,9 +236,7 @@ const transport = new StdioClientTransport({
   cwd: process.cwd(),
   env: {
     ...getDefaultEnvironment(),
-    PATH: provider === "codex"
-      ? `${process.env.MCP_AGENTS_TEST_BIN_DIR}:${process.env.PATH}`
-      : process.env.PATH,
+    PATH: `${process.env.MCP_AGENTS_TEST_BIN_DIR}:${process.env.PATH}`,
   },
   stderr: "pipe",
 });
@@ -259,6 +267,33 @@ try {
   const names = new Set(tools.map((tool) => tool.name));
   if (!names.has("ping") || !names.has(expectedTool)) {
     throw new Error(`missing expected tools: ${JSON.stringify([...names])}`);
+  }
+  if (provider === "gemini") {
+    const schema = tools.find((tool) => tool.name === expectedTool).inputSchema;
+    const defaultModel = modelOverride || "gemini-4-neon-high";
+    assert.deepEqual(schema.required, ["prompt"]);
+    assert.equal(schema.properties.model.type, "string");
+    assert.equal(schema.properties.model.default, defaultModel);
+    const prompt = "one prompt with spaces";
+    const call = (model) => client.callTool({ name: expectedTool, arguments: { prompt, model } });
+    for (const model of ["--bad", null, " ", 42]) {
+      const result = await call(model);
+      assert.equal(result.isError, true);
+      assert.equal(result.structuredContent.code, "invalid_arguments");
+    }
+    assert.ok(!existsSync(`${process.env.MCP_AGENTS_TEST_BIN_DIR}/agy.called`));
+    for (const [model, expected] of [
+      [undefined, defaultModel],
+      ["gemini-4-neon-low", "gemini-4-neon-low"],
+      ["neon", "gemini-4-neon-high"],
+    ]) {
+      const result = await call(model);
+      assert.ok(!result.isError, result.content[0].text);
+      const { cwd, argv } = JSON.parse(result.content[0].text);
+      assert.deepEqual(argv, ["--sandbox", "--model", expected, "-p", prompt]);
+      assert.match(cwd, /mcp-agents-gemini-/u);
+      assert.ok(!existsSync(cwd));
+    }
   }
 } catch (error) {
   failure = error;
@@ -972,6 +1007,8 @@ test_cli_flag "-v prints version"           "-v"        "mcp-agents v"
 test_cli_error "--bogus exits with error"   "--bogus"   "unknown option"
 test_cli_error "--provider without value"                  "--provider"                 "requires a value"
 test_cli_error "--model without value"                     "--model"                    "requires a value"
+test_cli_flag "--help shows Gemini Neon default" "--help" "gemini-4-neon-high"
+test_cli_error "Gemini rejects flag-like model IDs" "--provider gemini --model --bad" "invalid Gemini model"
 test_cli_flag "--help shows Claude allowlist" "--help" "MCP_AGENTS_CLAUDE_ALLOW_MODELS"
 test_cli_flag "--help shows Claude denylist" "--help" "MCP_AGENTS_CLAUDE_DENY_MODELS"
 test_cli_error "Claude filters require Claude" "--claude-deny-models fable" "only supported by --provider claude"
@@ -1200,7 +1237,9 @@ test_modern_stdio_provider \
 test_modern_stdio_provider \
   "modern stdio --provider claude → claude_code" "claude" "claude_code"
 test_modern_stdio_provider \
-  "modern stdio --provider gemini → gemini" "gemini" "gemini"
+  "modern stdio Gemini defaults to Neon and validates per-call models" "gemini" "gemini"
+test_modern_stdio_provider \
+  "Gemini --model overrides the default in discovery and agy" "gemini" "gemini" "gemini-4-carbon-medium"
 
 # ---------- Ping (all providers) ----------
 for p in claude gemini; do

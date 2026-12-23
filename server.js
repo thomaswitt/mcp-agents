@@ -66,6 +66,8 @@ const DEFAULT_CLAUDE_TIMEOUT_MS = 900_000;
 const DEFAULT_CLAUDE_JOB_TIMEOUT_MS = 7_200_000;
 const DEFAULT_CODEX_TIMEOUT_MS = 7_200_000;
 const CLI_VERSION_PROBE_TIMEOUT_MS = 3_000;
+const DEFAULT_GEMINI_MODEL = "gemini-4-neon-high";
+const GEMINI_MODEL_PATTERN = /^(?:neon|gemini-[a-z0-9][a-z0-9._-]*)$/;
 const DEFAULT_CODEX_MODEL = "gpt-6.3-astra";
 const DEFAULT_DAYBREAK_MODEL = "gpt-6-sol";
 const DAYBREAK_PROGRAM = "daybreakBlue";
@@ -480,10 +482,10 @@ const CLI_BACKENDS = {
     command: "agy",
     toolName: "gemini",
     description:
-      "Run the Antigravity CLI (`agy`, Google's Gemini-backed agent) with a prompt. Always runs in --sandbox mode (terminal restrictions enabled).",
+      "Run Google Gemini via Antigravity CLI (`agy`) in a temporary directory with --sandbox (terminal restrictions enabled).",
     stdinPrompt: false,
     isolateCwd: true,
-    buildArgs: (prompt) => ["--sandbox", "-p", prompt],
+    buildArgs: (prompt, model) => ["--sandbox", "--model", model, "-p", prompt],
   },
   codex: {
     passthrough: true,
@@ -648,6 +650,20 @@ function classifyClaudeResult(result, events = []) {
   };
 }
 
+// The available IDs depend on the agy login. Leave catalog checks to the CLI.
+function resolveGeminiModel(value) {
+  if (typeof value !== "string" || !GEMINI_MODEL_PATTERN.test(value)) return undefined;
+  return value === "neon" ? DEFAULT_GEMINI_MODEL : value;
+}
+
+function invalidModelResult(provider, problem) {
+  return {
+    isError: true,
+    content: [{ type: "text", text: `${provider} model ${problem}` }],
+    structuredContent: { code: "invalid_arguments", issues: [{ argument: "model", problem }] },
+  };
+}
+
 /**
  * Expand family names against the same closed catalog used for tool calls.
  * @param {string | undefined} value
@@ -744,6 +760,7 @@ Options:
   --claude-deny-models <list>    Block Claude families or full IDs, even if allowed
                                  [env: ${CLAUDE_DENY_MODELS_ENV}]
   --model <model>                Codex model [default: ${DEFAULT_CODEX_MODEL}]
+                                 Gemini model from agy models [default: ${DEFAULT_GEMINI_MODEL}, alias: neon]
   --codex-daybreak               Serve only dedicated read-only Daybreak Blue
                                  tools for authorized defensive work (Codex
                                  >= ${MINIMUM_DAYBREAK_VERSION}, OpenAI, default model: ${DEFAULT_DAYBREAK_MODEL})
@@ -1538,6 +1555,13 @@ function parseArgs() {
   if (provider !== "claude" && Object.keys(claudeModelFilters).length) {
     writeStderr("error: Claude model filters are only supported by --provider claude\n");
     process.exit(1);
+  }
+  if (provider === "gemini") {
+    model = resolveGeminiModel(model ?? DEFAULT_GEMINI_MODEL);
+    if (!model) {
+      writeStderr("error: invalid Gemini model. Use neon or a gemini- ID from agy models\n");
+      process.exit(1);
+    }
   }
   if (codexDaybreak && provider !== "codex") {
     writeStderr("error: --codex-daybreak is only supported by --provider codex\n");
@@ -12420,7 +12444,12 @@ async function main() {
         description: `Omit to use the ${effectiveTimeout}ms default. Override only for an explicit deadline. Use claude-start for long reviews.`,
       } : { description: `Optional timeout override (default ${effectiveTimeout}ms)` }),
     },
-    ...(claudeModels ? { model: claudeModels.property } : {}),
+    model: claudeModels?.property ?? {
+      type: "string",
+      pattern: GEMINI_MODEL_PATTERN.source,
+      default: model,
+      description: `Gemini ID from agy models. Defaults to ${model}. The alias neon selects ${DEFAULT_GEMINI_MODEL}.`,
+    },
   };
 
   const buildBlockingProviderServer = (era) => {
@@ -12466,16 +12495,20 @@ async function main() {
       };
     }
 
-    if (claudeModels &&
-        (params.name === backend.toolName || params.name === "claude-start") &&
-        Object.hasOwn(params.arguments ?? {}, "model") &&
-        !claudeModels.property.enum.includes(params.arguments.model)) {
-      const problem = `must be one of: ${claudeModels.property.enum.join(", ")}`;
-      return {
-        isError: true,
-        content: [{ type: "text", text: `Claude model ${problem}` }],
-        structuredContent: { code: "invalid_arguments", issues: [{ argument: "model", problem }] },
-      };
+    let selectedModel = properties.model.default;
+    if ((params.name === backend.toolName || (claudeModels && params.name === "claude-start")) &&
+        Object.hasOwn(params.arguments ?? {}, "model")) {
+      if (claudeModels) {
+        selectedModel = params.arguments.model;
+        if (!claudeModels.property.enum.includes(selectedModel)) {
+          return invalidModelResult("Claude", `must be one of: ${claudeModels.property.enum.join(", ")}`);
+        }
+      } else {
+        selectedModel = resolveGeminiModel(params.arguments.model);
+        if (!selectedModel) {
+          return invalidModelResult("Gemini", "must be neon or a gemini- ID from agy models");
+        }
+      }
     }
 
     if (claudeJobs?.handles(params.name)) {
@@ -12531,8 +12564,6 @@ async function main() {
         isError: true,
       };
     }
-
-    let selectedModel = rawArgs.model ?? claudeModels?.property.default;
 
     let isolatedWorkdir;
     let reapCliAttempt = () => {};
@@ -12610,7 +12641,7 @@ async function main() {
         const remainingMs = checkDeadline();
         const cliArgs = claudeModels
           ? backend.buildArgs(selectedModel, claudeModels)
-          : backend.buildArgs(prompt);
+          : backend.buildArgs(prompt, selectedModel);
         attempts += 1;
         let result;
         let normalized;
