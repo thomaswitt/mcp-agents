@@ -761,6 +761,8 @@ decides access for each turn. In `structuredContent.modelSettings`,
 | `model` | string | no | `gpt-6.3-astra` or `gpt-5.6-terra` |
 | `model_reasoning_effort` | string | no | `medium`, `high`, `xhigh`, or `max` |
 | `allow_subagents` | boolean | no | Enable native in-process Codex subagents for this thread; default `false` |
+| `ephemeral` | boolean | no | Keep the thread in memory only; default `false` |
+| `project_mcp_servers` | boolean | no | `false` starts the thread without the MCP servers from the project's `.codex/config.toml`; default `true` |
 | `goal` | string | no | Set the native durable objective; `""` suppresses the server default |
 
 `codex-reply` requires `prompt` and a nonblank `threadId`. It may accept `goal`
@@ -768,6 +770,24 @@ to replace or clear the native thread goal. Model, effort, sandbox, and subagent
 policy are inherited. Both schemas set `additionalProperties: false`; raw App
 Server config, instructions, provider selection, and per-call approval policy
 remain unavailable.
+
+An `ephemeral` thread is never stored. It cannot be continued with
+`codex-reply`, and Codex refuses a goal on it. If the server has a default
+goal, pass `goal: ""`.
+
+With `project_mcp_servers: false`, project instructions, rules and hooks still
+load. The bridge returns `codex_project_mcp_servers_not_disabled` and starts no
+turn if Codex does not report its config layers or if managed configuration
+keeps a server enabled. The setting is stored with the thread, so replies and
+reviews leave the servers out too, also after a bridge restart. If the stored
+setting is unreadable, the bridge refuses to load the thread. Such a thread
+cannot be forked or reviewed with `delivery: "detached"`, because the copy could
+lose the setting.
+
+With `ephemeral: true` or `project_mcp_servers: false`, the bridge compares
+Codex's answer with the request before it sends the prompt: working directory,
+sandbox, approval policy, ephemeral setting and model. A different or missing
+value returns `codex_settings_mismatch` and starts no turn.
 
 Run results report which model and reasoning effort were requested and which
 Codex reported, in `structuredContent.modelSettings`:
@@ -783,7 +803,7 @@ Codex reported, in `structuredContent.modelSettings`:
 | `status` | Meaning |
 | --- | --- |
 | `confirmed` | Codex reported exactly the requested value |
-| `mismatch` | Codex reported a different value; the call still succeeds |
+| `mismatch` | Codex reported a different value; the call still succeeds, except for a model difference with `ephemeral` or `project_mcp_servers: false` |
 | `unreported` | Codex reported nothing for this field |
 | `inherited` | Nothing was requested (`codex-reply`, `codex-review`); `reported` is what Codex resumed with |
 | `rerouted` | Codex rerouted the model during the turn; the effort is no longer known |
@@ -795,6 +815,24 @@ Codex's session configuration, not per-turn execution telemetry. The same
 object appears on `codex-start`, `codex-status`, and a finished job's
 `codex-result`, and on the error result of a turn that started and then
 failed, except an authentication failure.
+
+`codex` and `codex-start` also report the new thread as Codex answered it, in
+`structuredContent.session`:
+
+```json
+{
+  "provider": "codex",
+  "id": "019b…",
+  "cwd": "/Users/me/project",
+  "sandbox": "read-only",
+  "approvalPolicy": "never",
+  "ephemeral": false
+}
+```
+
+A value Codex did not report is `null`. The object is on the blocking result, on
+the start, status and result answers of a job, and on any error after the
+thread was started.
 
 #### Curated App Server tools
 
@@ -853,7 +891,8 @@ ${XDG_STATE_HOME:-$HOME/.local/state}/mcp-agents/codex/
 
 The durable allowlist contains sessions, archived sessions, Codex's native
 thread-writer locks, the native goal store, wrapper operation leases, retention
-metadata, and content-free bridge sidecars. General App Server SQLite state,
+metadata, content-free bridge sidecars, and `thread-restrictions/`, which names
+the threads started with `project_mcp_servers: false`. General App Server SQLite state,
 logs, config, cache, and auth snapshots remain in private per-generation homes
 and are removed after the child exits.
 
@@ -1459,8 +1498,9 @@ are available. The leaf instruction also forbids test execution, installs,
 delegation, and external side effects.
 
 Intermediate model output, tool inputs and results, paths, and reasoning are
-not forwarded through MCP; only sanitized phase status and the final verdict
-are exposed.
+not forwarded through MCP. Only sanitized phase status, the final verdict, and
+the CLI's reported `session` and model are exposed. The session names the
+working directory and the available tools.
 
 #### `claude_code` parameters
 
@@ -1469,10 +1509,45 @@ are exposed.
 | `prompt` | `string` | yes | Prompt sent to Claude Code |
 | `model` | `string` | no | One of the [permitted model IDs](#restricting-claude-models), defaulting to Opus 5.6 when permitted |
 | `timeout_ms` | `integer` | no | Timeout in milliseconds; default 900,000 / 15 minutes |
+| `single_attempt` | `boolean` | no | Start the CLI once and return an empty answer or quota error as an error; default `false` |
+| `permission_modes` | `string[]` | no | Permission modes the caller accepts, such as `["plan"]`; not supported on Windows |
 
 Additional `tools/call` arguments such as `effort` or `config` are
-ignored. Calls run with `--output-format json`; the bridge returns the assistant
-`result` text or an MCP error when `is_error=true`.
+ignored. Calls run with `--output-format stream-json --verbose`; the bridge
+returns the assistant `result` text or an MCP error when `is_error=true`.
+
+`structuredContent` carries the answer as `content` next to what the CLI
+reported when it started. An answer of several megabytes is only in the text
+block.
+
+```json
+{
+  "content": "…",
+  "session": {
+    "provider": "claude",
+    "id": "6c7d…",
+    "cwd": "/Users/me/project",
+    "permissionMode": "plan",
+    "tools": ["Bash", "Read"]
+  },
+  "modelSettings": {
+    "model": { "requested": "claude-opus-5-6", "reported": "claude-opus-5-6", "status": "confirmed" }
+  }
+}
+```
+
+The `status` values are those of the [Codex results](#core-calls), except that
+`rerouted` means another model took over after an overload or a quota error.
+Errors name the session too, once the CLI has reported it. When a retry fails
+before it reports its own, they name the one before it. `claude-status` and
+`claude-result` return the same `session` and `modelSettings`.
+
+`permission_modes` does not set a mode. The mode still comes from your Claude
+settings. The bridge compares the CLI's first report with the requested model,
+its own working directory and the accepted modes. On a different or missing
+value it ends the CLI and returns `claude_settings_mismatch`. The CLI already
+has the prompt by then, so a tool may have run. A quota error is not retried
+on another model.
 
 Blocking quota retries require explicit first-turn metadata showing zero API
 duration and token usage, empty model usage, and no reported tool or subagent
@@ -1495,10 +1570,37 @@ that the bridge removes afterwards. Include any relevant code in the prompt.
 | `prompt` | `string` | yes | Prompt sent to `agy` |
 | `model` | `string` | no | A `gemini-*` ID from `agy models` or the alias `neon` for `gemini-4-neon-high` |
 | `timeout_ms` | `integer` | no | Timeout in milliseconds; default 300,000 / 5 minutes |
+| `output_schema` | `object` | no | JSON Schema for the answer; see [structured output](#structured-output) |
+| `account` | `string` | no | Account `agy` must be signed in with |
 
 The default is `gemini-4-neon-high`. To change it for a server, use
 `mcp-agents --provider gemini --model gemini-4-neon-low`. The per-call
 `model` takes precedence. The bridge ignores additional arguments.
+
+With `account`, the bridge first compares the exact name with the one
+`agy login --status` reports. Another account returns
+`gemini_account_mismatch`, and the prompt is not sent.
+
+#### Structured output
+
+With `output_schema`, the prompt goes to `agy` on stdin, and the run may only
+answer. The result has three parts:
+
+- `structuredContent.output` is the CLI's structured output, unchanged. The
+  bridge does not check it against the schema.
+- `structuredContent.session` is
+  `{ provider: "gemini", id, cwd, permissionMode, account }` as reported by the
+  CLI. `id` is the conversation ID.
+- `structuredContent.modelSettings.model` compares the requested model with the
+  reported one, like the [Codex results](#core-calls).
+
+| Error code | Meaning |
+| --- | --- |
+| `gemini_account_mismatch` | `agy` is signed in with another account; nothing was sent |
+| `gemini_settings_mismatch` | The CLI reported another model, working directory or permission mode than `strict` |
+| `gemini_tool_activity` | The run did something other than answer |
+| `gemini_invalid_output` | The event stream was incomplete, out of order or not strict JSON, or had no structured output |
+| `gemini_unavailable` | The CLI is missing, not signed in, timed out or ended with an error. The CLI's own message can name the account, so the bridge leaves it out; run `agy` directly to see it |
 
 ### `browser`: advanced remote Chrome pass-through
 

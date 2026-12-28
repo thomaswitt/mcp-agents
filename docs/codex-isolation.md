@@ -38,6 +38,27 @@ define a server with the same name, wider tools or approvals and the same
 keyring login. Codex resource tools (`list_mcp_resources` and
 `read_mcp_resource`) may operate outside `enabled_tools`.
 
+`project_mcp_servers: false` sets `mcp_servers.<name>.enabled = false` in the
+thread's config for every `[mcp_servers]` entry of the project layers that
+`config/read` reports. It leaves project trust and the other project settings
+alone, and does not cover servers from plugins a project turns on.
+
+- Count layers marked disabled as well. Starting a writable thread trusts an
+  undecided project and loads them.
+- Repeat the project's `command` or `url` in each entry. Codex rejects an entry
+  without a transport while the project layer is not loaded.
+- Refuse the call when the layers are missing or a managed layer, which
+  outranks thread config, enables one of the servers.
+- Codex does not store thread config. `resumeThread` must supply it whenever it
+  loads such a thread. The bridge keeps one private record per thread under
+  `thread-restrictions/`, written before the first turn and removed with the
+  thread by retention. A record that exists but cannot be read must refuse the
+  load, never fall back to the project's servers.
+- Refuse forks and detached reviews of such a thread. Codex stores the copy
+  before the bridge could write a record for it.
+- Never pass on Codex's config errors for such a thread. They quote the faulty
+  line, which can hold a secret.
+
 ## Remote server allowlist
 
 Use `--codex-mcp-servers` or `MCP_AGENTS_CODEX_MCP_SERVERS`. For each named

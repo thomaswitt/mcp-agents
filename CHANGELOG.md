@@ -5,6 +5,39 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.55.0] - 2026-12-28
+
+### Added
+
+- `codex` and `codex-start` accept `ephemeral` to keep a thread in memory only
+  and `project_mcp_servers: false` to start it without the MCP servers from the
+  project's `.codex/config.toml`. With either one, no turn starts unless Codex
+  confirms the requested working directory, sandbox, approval policy, ephemeral
+  setting and model (`codex_settings_mismatch`). A thread started without the
+  project's servers never loads them later and cannot be forked.
+- `claude_code` accepts `single_attempt` to start the CLI only once and
+  `permission_modes` to stop a run whose model, working directory or permission
+  mode is not the expected one (`claude_settings_mismatch`).
+- `gemini` accepts `output_schema` for a structured answer from a run that may
+  not use tools, and `account` to refuse the call when `agy` is signed in with
+  another account.
+- `structuredContent.session` reports the session, working directory and
+  permissions the provider itself named, on results and errors of `codex`,
+  `claude_code`, structured `gemini` calls and background jobs. Claude and
+  Gemini results also report the requested and actual model.
+
+### Changed
+
+- `claude_code` reads the CLI's event stream instead of one final JSON object
+  and returns `structuredContent`. Its text answer is unchanged. A run that ends
+  without a result now counts as an empty answer, or as an error without a retry
+  when it had already started to work.
+
+### Fixed
+
+- `claude_code` and `gemini` answers no longer get broken characters when a
+  character is split between two reads of the CLI's output.
+
 ## [0.54.0] - 2026-12-23
 
 ### Changed

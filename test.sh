@@ -341,6 +341,579 @@ EOF
   rm -rf "$tmpdir"
 }
 
+# ── Helper: settings, sessions and structured answers of the blocking tools. ──
+# The fake CLIs replay the script the prompt carries, so every case states the
+# provider's side in full: one run per process, in order.
+test_provider_settings() {
+  local label="$1"
+  local provider="$2"
+  local tmpdir output_file status
+
+  echo "--- $label ---"
+
+  tmpdir=$(cd "$(mktemp -d)" && pwd -P)
+  output_file="$tmpdir/output.txt"
+  mkdir "$tmpdir/bin" "$tmpdir/work"
+  ln -s "$tmpdir/work" "$tmpdir/link"
+  cat >"$tmpdir/bin/claude" <<'EOF'
+#!/usr/bin/env node
+const { spawn } = require("node:child_process");
+const { appendFileSync, existsSync, readFileSync } = require("node:fs");
+const argv = process.argv.slice(2);
+const agy = process.argv[1].endsWith("agy");
+if (argv[0] === "--version") { console.log("9.9.9"); process.exit(0); }
+const state = `${process.argv[1]}.log`;
+const log = (entry) => appendFileSync(state, `${JSON.stringify({ pid: process.pid, argv, ...entry })}\n`);
+if (agy && argv[0] === "login") {
+  const login = JSON.parse(readFileSync(`${process.argv[1]}.login`, "utf8"));
+  log({ login: true });
+  process.stdout.write(login.stdout ?? "");
+  process.stderr.write(login.stderr ?? "");
+  process.exit(login.code ?? 0);
+}
+const runs = existsSync(state)
+  ? readFileSync(state, "utf8").trim().split("\n").filter((line) => !JSON.parse(line).login).length
+  : 0;
+let input = "";
+process.stdin.setEncoding("utf8").on("data", (chunk) => { input += chunk; }).on("end", async () => {
+  const plain = agy && argv.includes("-p");
+  // A job sends its prompt as an event and closes stdin when it is canceled.
+  const job = !agy && argv.includes("--input-format");
+  const prompt = plain ? argv.at(-1) : agy || job ? JSON.parse(input.split("\n")[0]).message.content : input;
+  const run = JSON.parse(prompt).runs[runs];
+  let child;
+  if (run.hold) {
+    child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "inherit" });
+  }
+  if (run.silent) {
+    child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    child.unref();
+  }
+  if (run.linger) {
+    // A number is the life of a helper that left the group and cannot be killed with it.
+    const escaped = typeof run.linger === "number";
+    child = spawn(process.execPath, ["-e", escaped ? `setTimeout(() => {}, ${run.linger})` : "setInterval(() => {}, 1000)"], {
+      stdio: ["ignore", run.stdout ? "inherit" : "ignore", "inherit"], detached: escaped,
+    });
+    child.unref();
+  }
+  log({ input, cwd: process.cwd(), [typeof run.linger === "number" ? "escaped" : "child"]: child?.pid });
+  const write = (data) => new Promise((resolve) => process.stdout.write(data, resolve));
+  for (const line of run.lines ?? []) {
+    if (line.split) {
+      const bytes = Buffer.from(`${JSON.stringify(line.split)}\n`);
+      const half = bytes.indexOf(0xf0) + 2;
+      await write(bytes.subarray(0, half));
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      await write(bytes.subarray(half));
+    } else if (line.open) {
+      await write(JSON.stringify(line.open));
+    } else if (line.big) {
+      const pad = "x".repeat(21 * 1024 * 1024);
+      await write(`${JSON.stringify(line.last ? { pad, ...line.big } : { ...line.big, pad })}\n`);
+    } else if (line.long) {
+      await write(`${JSON.stringify({ ...line.long, result: (line.text ?? "y").repeat(line.length) })}\n`);
+    } else {
+      const text = typeof line.raw === "string" ? line.raw : JSON.stringify(line);
+      await write(`${text.replaceAll("$CWD", process.cwd())}\n`);
+    }
+  }
+  process.stderr.write(run.stderr ?? "");
+  if (run.hold) setInterval(() => {}, 1000);
+  else process.exitCode = run.code ?? 0;
+});
+EOF
+  cp "$tmpdir/bin/claude" "$tmpdir/bin/agy"
+  chmod +x "$tmpdir/bin/claude" "$tmpdir/bin/agy"
+  set +e
+  MCP_AGENTS_TEST_DIR="$tmpdir" MCP_AGENTS_TEST_SERVER="$(pwd)/server.js" \
+    "$TIMEOUT_CMD" 60 node --input-type=module - "$provider" >"$output_file" 2>&1 <<'EOF'
+import assert from "node:assert/strict";
+import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { Client } from "@modelcontextprotocol/client";
+import { StdioClientTransport, getDefaultEnvironment } from "@modelcontextprotocol/client/stdio";
+import { dirname } from "node:path";
+
+const provider = process.argv[2];
+const dir = process.env.MCP_AGENTS_TEST_DIR;
+const cli = `${dir}/bin/${provider === "claude" ? "claude" : "agy"}`;
+const tool = provider === "claude" ? "claude_code" : "gemini";
+const client = new Client({ name: "mcp-agents-settings-test", version: "0.0.0" });
+const server = (...nodeArgs) => new StdioClientTransport({
+  command: process.execPath,
+  args: [...nodeArgs, process.env.MCP_AGENTS_TEST_SERVER, "--provider", provider],
+  cwd: `${dir}/work`,
+  // Never the caller's PATH: a case without a fake CLI must not find the real one.
+  env: { ...getDefaultEnvironment(), PATH: `${dir}/bin:${dirname(process.execPath)}:/usr/bin:/bin` },
+  stderr: "pipe",
+});
+const transport = server();
+let stderr = "";
+transport.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+await client.connect(transport);
+appendFileSync(process.env.MCP_AGENTS_TEST_CHILD_REGISTRY, `${transport.pid}\n`);
+
+// A killed process stays visible until the system has collected it.
+const gone = async (pid) => {
+  for (let tries = 0; tries < 40; tries += 1) {
+    try { process.kill(pid, 0); } catch { return true; }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return false;
+};
+const call = async (runs, args = {}) => {
+  rmSync(`${cli}.log`, { force: true });
+  const result = await client.callTool({
+    name: tool,
+    arguments: { prompt: JSON.stringify({ runs }), ...args },
+  });
+  const log = existsSync(`${cli}.log`)
+    ? readFileSync(`${cli}.log`, "utf8").trim().split("\n").map((line) => JSON.parse(line))
+    : [];
+  for (const { pid, child, escaped } of log) {
+    if (escaped) try { process.kill(escaped, "SIGKILL"); } catch {}
+    assert.ok(await gone(pid), "the CLI outlived its call");
+    if (child) assert.ok(await gone(child), "a CLI child outlived its call");
+  }
+  return { ...result, data: result.structuredContent, text: result.content[0].text, log };
+};
+const cases = {
+  async claude() {
+    const opus = "claude-opus-5-6";
+    const fable = "claude-fable-5-2";
+    const init = (overrides = {}) => ({
+      type: "system", subtype: "init", session_id: "session-1", cwd: "$CWD", model: opus,
+      permissionMode: "auto", tools: ["Bash", "Read"], ...overrides,
+    });
+    const hook = { type: "system", subtype: "hook_started" };
+    const answer = (result, extra = {}) => ({ type: "result", subtype: "success", is_error: false, result, ...extra });
+    const session = {
+      provider: "claude", id: "session-1", cwd: `${dir}/work`, permissionMode: "auto", tools: ["Bash", "Read"],
+    };
+    const model = (requested, reported, status) => ({ model: { requested, reported, status } });
+    const confirmed = { session, modelSettings: model(opus, opus, "confirmed") };
+
+    let got = await call([{ lines: [hook, init(), { raw: "not json" }, answer("DONE")] }]);
+    assert.equal(got.text, "DONE");
+    assert.ok(!got.isError);
+    assert.deepEqual(got.data, { content: "DONE", ...confirmed });
+    assert.deepEqual(got.log[0].argv.slice(-3), ["--output-format", "stream-json", "--verbose"]);
+
+    got = await call([{ lines: [answer("DONE")] }]);
+    assert.deepEqual(got.data, {
+      content: "DONE",
+      session: { provider: "claude", id: null, cwd: null, permissionMode: null, tools: null },
+      modelSettings: model(opus, null, "unreported"),
+    });
+
+    // A character split across two chunks, and a tool result of any size.
+    got = await call([{ lines: [init(), { split: answer("🚀 ok") }] }]);
+    assert.equal(got.text, "🚀 ok");
+    got = await call([{ lines: [init(), { big: { type: "user" } }, answer("DONE")] }]);
+    assert.equal(got.text, "DONE");
+    got = await call([{ lines: [init(), { big: { type: "result" } }] }, { lines: [answer("NO")] }]);
+    assert.match(got.text, /maxBuffer exceeded/u);
+    assert.equal(got.log.length, 1);
+
+    // Settings too long to read are not skipped like a tool result.
+    for (const line of [{ big: init() }, { big: { type: "system", session_id: "s", ...init() } }, { big: init(), last: true }]) {
+      got = await call([{ hold: true, lines: [line] }], { permission_modes: ["auto"] });
+      assert.match(got.text, /maxBuffer exceeded/u);
+    }
+    for (const line of [
+      { big: { type: "system", subtype: "hook_response" } }, { big: { type: "system", id: 1, subtype: "hook_response" } },
+      { big: { session_id: "s", type: "user", message: { type: "result" } } }, { big: { type: "user" }, last: true },
+    ]) {
+      got = await call([{ lines: [init(), line, answer("DONE")] }]);
+      assert.equal(got.text, "DONE");
+    }
+    // A very long answer is sent once, so it still fits the client's frame limit.
+    got = await call([{ lines: [init(), { long: answer(""), length: 6 * 1024 * 1024 }] }]);
+    assert.equal(got.text.length, 6 * 1024 * 1024);
+    assert.deepEqual(got.data, confirmed);
+    got = await call([{ lines: [init(), { long: answer("", { is_error: true }), text: "x\n", length: 3 * 1024 * 1024 }] }], { single_attempt: true });
+    assert.equal(got.isError, true);
+    assert.deepEqual(got.data, confirmed);
+    // The deadline ends the wait for a helper, not the answer it held up.
+    got = await call([{ linger: 30_000, stdout: true, lines: [init(), { open: answer("DONE") }] }], { timeout_ms: 2_000 });
+    assert.equal(got.text, "DONE");
+
+    // The CLI fell back to another model after init.
+    got = await call([{ lines: [
+      init(),
+      { type: "assistant", message: { model: "claude-sonnet-5-5", content: [] }, parent_tool_use_id: "sub" },
+      { type: "assistant", message: { model: "claude-opus-5-5", content: [] } },
+      { type: "assistant", message: { model: "<synthetic>", content: [] } },
+      answer("DONE"),
+    ] }]);
+    assert.deepEqual(got.data.modelSettings, model(opus, "claude-opus-5-5", "rerouted"));
+
+    // Empty answers: one retry, none with single_attempt.
+    const empty = { lines: [init(), answer("")] };
+    const second = { lines: [init({ session_id: "session-2" }), answer("AGAIN")] };
+    got = await call([empty, second]);
+    assert.equal(got.text, "AGAIN");
+    assert.equal(got.data.session.id, "session-2");
+    got = await call([empty, second], { single_attempt: false });
+    assert.equal(got.text, "AGAIN");
+    got = await call([empty, second], { single_attempt: true });
+    assert.equal(got.isError, true);
+    assert.equal(got.log.length, 1);
+    assert.deepEqual(got.data, { message: got.text, ...confirmed });
+    assert.match(got.text, /empty output/u);
+    assert.doesNotMatch(got.text, /twice/u);
+    got = await call([{ lines: [init()] }, second], { single_attempt: true });
+    assert.equal(got.isError, true);
+    assert.equal(got.log.length, 1);
+
+    // A run that worked but ended without a result is not started again.
+    const work = { type: "assistant", message: { model: opus, content: [{ type: "tool_use" }] } };
+    got = await call([{ lines: [init(), work] }, second]);
+    assert.match(got.text, /without a result/u);
+    assert.deepEqual(got.data, { message: got.text, ...confirmed });
+    assert.equal(got.log.length, 1);
+    // A retry that fails early leaves the first session as the last known one.
+    got = await call([empty, { code: 3, stderr: "boom" }]);
+    assert.match(got.text, /exit code 3/u);
+    assert.equal(got.log.length, 2);
+    assert.deepEqual(got.data.session, session);
+
+    // Quota errors: Fable is retried on another model, never with the new arguments.
+    const quota = { code: 1, lines: [init({ model: fable }), answer("no credits", {
+      is_error: true, api_error: "model_requires_usage_credits", num_turns: 1, duration_api_ms: 0,
+      usage: {
+        input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0,
+      },
+      modelUsage: {},
+    })] };
+    got = await call([quota, { lines: [init(), answer("DONE")] }], { model: fable });
+    assert.equal(got.text, "DONE");
+    assert.deepEqual(got.data.modelSettings, model(fable, opus, "rerouted"));
+    for (const args of [{ single_attempt: true }, { permission_modes: ["auto"] }]) {
+      got = await call([quota, second], { model: fable, ...args });
+      assert.equal(got.isError, true);
+      assert.equal(got.log.length, 1);
+      assert.match(got.text, /usage credits/u);
+      assert.deepEqual(got.data.modelSettings, model(fable, fable, "confirmed"));
+    }
+    // The error counts even without a final newline while a helper keeps stderr open.
+    const [fableInit, noCredits] = quota.lines;
+    got = await call([{ linger: true, lines: [fableInit, { open: noCredits }] }], {
+      model: fable, single_attempt: true, timeout_ms: 10_000,
+    });
+    assert.match(got.text, /usage credits/u);
+
+    // Accepted settings. A symlinked spelling is the same directory.
+    const modes = { permission_modes: ["plan", "auto"] };
+    got = await call([{ lines: [init(), answer("DONE")] }], modes);
+    assert.deepEqual(got.data, { content: "DONE", ...confirmed });
+    got = await call([{ lines: [init({ cwd: `${dir}/link` }), answer("DONE")] }], modes);
+    assert.equal(got.text, "DONE");
+    assert.equal(got.data.session.cwd, `${dir}/link`);
+
+    // Any difference or missing value ends the whole group at init.
+    for (const [overrides, name] of [
+      [{ model: "claude-sonnet-5-5" }, "model"],
+      [{ model: undefined }, "model"],
+      [{ cwd: dir }, "working directory"],
+      [{ cwd: "" }, "working directory"],
+      [{ permissionMode: "bypassPermissions" }, "permission mode"],
+      [{ permissionMode: undefined }, "permission mode"],
+    ]) {
+      const settings = { ...init(overrides), session_id: "stopped" };
+      got = await call([{ hold: true, lines: [hook, settings] }, second], modes);
+      assert.equal(got.isError, true);
+      assert.equal(got.data.code, "claude_settings_mismatch");
+      assert.match(got.text, new RegExp(`requested ${name}\\.`, "u"));
+      assert.equal(got.data.session.id, "stopped");
+      assert.equal(got.log.length, 1);
+    }
+    const failed = (result, extra) => answer(result, { is_error: true, ...extra });
+    for (const lines of [[answer("DONE")], [answer("")], [], [failed("no")], [noCredits], [work]]) {
+      got = await call([{ lines }, second], modes);
+      assert.equal(got.data.code, "claude_settings_mismatch");
+      assert.equal(got.data.session, undefined);
+      assert.equal(got.log.length, 1);
+    }
+
+    for (const code of [0, 1]) {
+      got = await call([{ code, silent: true, lines: [failed("no")] }, second], modes);
+      assert.equal(got.data.code, "claude_settings_mismatch");
+      assert.equal(got.log.length, 1);
+    }
+    for (const code of [0, 1]) {
+      got = await call([{ code, silent: true, lines: [failed("Not logged in")] }], modes);
+      assert.match(got.text, /claude auth login|log ?in/iu);
+      assert.equal(got.data, undefined);
+      got = await call([{ code, silent: true, lines: [{ long: failed(""), length: 11 * 1024 * 1024 }] }], modes);
+      assert.equal(got.isError, true);
+    }
+    got = await call([{ code: 1, silent: true, stderr: "boom" }], modes);
+    assert.match(got.text, /exit code 1[\s\S]*boom/u);
+
+    // Windows cannot end a process group, so the check is refused before a start.
+    const windows = new Client({ name: "mcp-agents-settings-test", version: "0.0.0" });
+    await windows.connect(server("--import", 'data:text/javascript,Object.defineProperty(process,"platform",{value:"win32"})'));
+    rmSync(`${cli}.log`, { force: true });
+    const args = { prompt: JSON.stringify({ runs: [{ lines: [init(), answer("DONE")] }] }) };
+    got = await windows.callTool({ name: tool, arguments: { ...args, ...modes } });
+    assert.deepEqual(got.structuredContent.issues, [{ argument: "permission_modes", problem: "is not supported on Windows" }]);
+    assert.ok(!existsSync(`${cli}.log`));
+    got = await windows.callTool({ name: tool, arguments: args });
+    assert.equal(got.content[0].text, "DONE");
+    await windows.close();
+
+    // A job canceled before its session was known still reports it afterwards.
+    rmSync(`${cli}.log`, { force: true });
+    const job = async (name, args) =>
+      (await client.callTool({ name, arguments: args })).structuredContent;
+    const { jobId } = await job("claude-start", { prompt: JSON.stringify({ runs: [{ lines: [init()] }] }), cwd: `${dir}/work` });
+    let state = await job("claude-cancel", { jobId });
+    while (state.state !== "canceled") state = await job("claude-status", { jobId, cursor: state.cursor });
+    assert.deepEqual(state.session, session);
+    for (const [name, args] of [["claude-result", {}], ["claude-result", { offset: -1 }], ["claude-status", {}]]) {
+      state = await job(name, { jobId, ...args });
+      assert.deepEqual(state.session, session, name);
+    }
+    assert.equal(state.code, "invalid_arguments");
+
+    // Other errors keep their text and name the session once it is known.
+    got = await call([{ code: 3, stderr: "boom", lines: [init()] }]);
+    assert.match(got.text, /exit code 3[\s\S]*boom/u);
+    assert.deepEqual(got.data, { message: got.text, ...confirmed });
+    got = await call([{ code: 3, stderr: "boom" }]);
+    assert.equal(got.data, undefined);
+    got = await call([{ hold: true, lines: [init()] }], { timeout_ms: 1500 });
+    assert.match(got.text, /timed out after 1500ms/u);
+    assert.deepEqual(got.data.session, session);
+
+    for (const [argument, value] of [
+      ["single_attempt", "true"], ["single_attempt", null],
+      ["permission_modes", []], ["permission_modes", "auto"], ["permission_modes", ["auto", " "]],
+    ]) {
+      got = await call([second], { [argument]: value });
+      assert.equal(got.data.code, "invalid_arguments");
+      assert.equal(got.data.issues[0].argument, argument);
+      assert.equal(got.log.length, 0);
+    }
+    // Another provider's argument is ignored like any unknown one.
+    got = await call([{ lines: [init(), answer("DONE")] }], { account: "x", output_schema: 1 });
+    assert.equal(got.text, "DONE");
+  },
+  async gemini() {
+    const login = (value) => writeFileSync(`${cli}.login`, JSON.stringify(value));
+    const account = "reviewer@example.com";
+    const signedIn = { stdout: `Signed in as ${account} (Google OAuth).\n` };
+    login(signedIn);
+    const neon = "gemini-4-neon-high";
+    const schema = { type: "object", properties: { word: { type: "string" } }, required: ["word"] };
+    const structured = { output_schema: schema };
+    const id = "conversation-1";
+    const init = (overrides = {}, conversation = id) => ({
+      event: "init", conversation_id: conversation,
+      init: { model: neon, cwd: "$CWD", tools: 60, permission_mode: "strict", ...overrides },
+    });
+    const step = (step_type, conversation_id = id) =>
+      ({ event: "step_update", step_update: { conversation_id, step_index: 0, step_type } });
+    const result = (overrides = {}) => ({
+      event: "result",
+      result: { conversation_id: id, status: "SUCCESS", response: "{}", structured_output: { word: "OK" }, ...overrides },
+    });
+    const good = [init(), step("user_input"), step("agent_response"), step("checkpoint"), step("finish"), result()];
+
+    let got = await call([{ lines: good }], { ...structured, timeout_ms: 20_001 });
+    assert.ok(!got.isError, got.text);
+    const [check, run] = got.log;
+    assert.deepEqual(check.argv, ["login", "--status"]);
+    assert.deepEqual(run.argv, [
+      "--no-server", "--sandbox", "--model", neon, "--disable-slash-commands",
+      "--settings", '{"toolPermission":"strict","agentMode":""}', "--print-timeout", "20.001s",
+      "--json-schema", JSON.stringify(schema), "--input-format", "stream-json", "--output-format", "stream-json",
+    ]);
+    assert.deepEqual(JSON.parse(run.input), {
+      event: "user", message: { content: JSON.stringify({ runs: [{ lines: good }] }) },
+    });
+    assert.match(run.cwd, /mcp-agents-gemini-/u);
+    assert.ok(!existsSync(run.cwd));
+    const session = { provider: "gemini", id, cwd: run.cwd, permissionMode: "strict", account };
+    const modelSettings = { model: { requested: neon, reported: neon, status: "confirmed" } };
+    assert.deepEqual(got.data, { output: { word: "OK" }, session, modelSettings });
+    assert.deepEqual(JSON.parse(got.text), { word: "OK" });
+
+    // The output is passed on as it came, even when it breaks the schema.
+    for (const output of [{ other: [1, { a: null }] }, [], "text", 0, false, null]) {
+      got = await call([{ lines: [init(), result({ structured_output: output })] }], structured);
+      assert.deepEqual(got.data.output, output);
+    }
+
+    // A helper that keeps stderr open does not hold up a finished run. One that
+    // cannot be stopped with the run makes it end too late.
+    let before = Date.now();
+    got = await call([{ lines: good, linger: true }], { ...structured, timeout_ms: 20_000 });
+    assert.deepEqual(got.data.output, { word: "OK" });
+    assert.ok(Date.now() - before < 15_000);
+    for (const extra of [{}, { hold: true }]) {
+      before = Date.now();
+      got = await call([{ lines: good, ...extra, linger: 30_000 }], { ...structured, timeout_ms: 2_000 });
+      assert.equal(got.data.code, "gemini_unavailable");
+      assert.match(got.text, /timed out after 2000ms/u);
+      assert.equal(got.data.session.id, id);
+      assert.ok(Date.now() - before < 15_000);
+    }
+
+    // Numbers keep their spelling, also those JavaScript cannot hold.
+    const numbers = '{"n":[9007199254740993,1.0,-0,1e2,0.1],"s":"1.0"}';
+    got = await call([{ lines: [init(), {
+      raw: `{"event":"result","result":{"conversation_id":"${id}","status":"SUCCESS","structured_output":${numbers}}}`,
+    }] }], structured);
+    assert.equal(got.text, numbers);
+    assert.deepEqual(got.data.output, JSON.parse(numbers));
+
+    // The account is compared before the prompt is sent, with or without a schema.
+    const plain = { lines: [{ raw: "PLAIN" }] };
+    got = await call([plain], { account });
+    assert.equal(got.text, "PLAIN");
+    assert.equal(got.data, undefined);
+    assert.deepEqual(got.log[1].argv.slice(0, 4), ["--sandbox", "--model", neon, "-p"]);
+    got = await call([plain]);
+    assert.equal(got.log.length, 1);
+    got = await call([{ lines: [{ split: "🚀 plain" }] }]);
+    assert.equal(got.text, '"🚀 plain"');
+    for (const args of [{ account: "other@example.com" }, { account: account.toUpperCase(), ...structured }]) {
+      got = await call([plain], args);
+      assert.equal(got.data.code, "gemini_account_mismatch");
+      assert.ok(!JSON.stringify(got).includes(account));
+      assert.ok(got.log.every((entry) => entry.login));
+    }
+    for (const state of [{ stdout: "Not signed in.\n" }, { ...signedIn, code: 1 }]) {
+      login(state);
+      got = await call([{ lines: good }], structured);
+      assert.equal(got.data.code, "gemini_unavailable");
+      assert.equal(got.log.length, 1);
+    }
+    login({ stderr: signedIn.stdout });
+    got = await call([{ lines: good }], { ...structured, account });
+    assert.equal(got.data.session.account, account);
+
+    // The CLI's own words can name the account or repeat the prompt.
+    const words = `${account} said PRIVATE-WORDS`;
+    const fails = async (code, runs, wanted = {}) => {
+      const failed = await call([{ lines: good, ...runs }], { ...structured, ...wanted.args });
+      assert.doesNotMatch(failed.text + failed.data?.message, /reviewer@|PRIVATE-WORDS/u);
+      assert.equal(failed.isError, true, JSON.stringify(runs));
+      assert.equal(failed.data.code, code, `${failed.text} ${JSON.stringify(runs)}`);
+      assert.equal(failed.data.output, undefined);
+      if (wanted.session !== undefined) assert.equal(failed.data.session?.id ?? null, wanted.session);
+      return failed;
+    };
+    for (const overrides of [
+      { model: "gemini-4-neon-low" }, { model: undefined }, { cwd: dir }, { cwd: undefined },
+      { permission_mode: "auto" }, { permission_mode: undefined },
+    ]) {
+      await fails("gemini_settings_mismatch", { hold: true, lines: [init(overrides)] }, { session: id });
+    }
+    for (const type of ["run_command", "view_file", "new_step"]) {
+      got = await fails("gemini_tool_activity", { hold: true, lines: [init(), step(type)] }, { session: id });
+      assert.match(got.text, new RegExp(type, "u"));
+    }
+    const extra = (line, lines = good) => ({ lines: [...lines.slice(0, 2), line, ...lines.slice(2)] });
+    for (const run of [
+      extra({ raw: "not json" }),
+      extra({ raw: "" }),
+      extra({ raw: "[]" }),
+      extra({ raw: `{"event":"step_update","step_update":{"conversation_id":"${id}","step_type":"finish","step_type":"finish"}}` }),
+      extra({ raw: `{"event":"step_update","step_update":{"conversation_id":"${id}","step_type":"finish","a":[{"\\u0062":1,"b":2}]}}` }),
+      extra({ event: "future" }),
+      extra({ raw: words }),
+      extra(step(undefined)),
+      extra(step("finish", "conversation-2")),
+      extra(init()),
+      { lines: good.slice(1) },
+      { lines: [step("user_input"), ...good] },
+      { lines: good.slice(0, -1) },
+      { lines: [] },
+      { lines: [...good, step("finish")] },
+      { lines: [...good, result()] },
+      { lines: [init({}, ""), result({ conversation_id: "" })] },
+      { lines: [init(), result({ structured_output: undefined })] },
+      { lines: [init(), result({ status: undefined })] },
+      { lines: [init(), result({ conversation_id: undefined })] },
+    ]) await fails("gemini_invalid_output", run);
+    // Equal keys in sibling objects and escaped quotes are fine.
+    got = await call([{ lines: [init(), result({ structured_output: { a: [{ b: 1 }, { b: 2 }], c: { "b\":": "\\" } } })] }], structured);
+    assert.deepEqual(got.data.output, { a: [{ b: 1 }, { b: 2 }], c: { "b\":": "\\" } });
+
+    // agy ends a print timeout with exit 0 and status SUCCESS.
+    const timedOut = result({ finished_reason: "print_timeout", structured_output: undefined });
+    for (const run of [
+      { lines: [init(), timedOut], stderr: 'AGY_ERROR: {"status":"DEADLINE_EXCEEDED"}\n' },
+      { lines: [init(), timedOut] },
+      { lines: [init(), result({ finished_reason: "print_timeout" })] },
+      { lines: [init()], stderr: `note\nAGY_ERROR: {"status":"INTERNAL"} ${words}\n` },
+      { stderr: `AGY_ERROR: ${words}\n` },
+      { lines: [init(), result({ status: "ERROR", error: words })] },
+      { lines: [init(), result({ status: words })] },
+      { code: 1, stderr: words },
+      { code: 1, lines: [{ raw: "crashed" }] },
+    ]) await fails("gemini_unavailable", run);
+    got = await fails("gemini_unavailable", {
+      code: 1,
+      lines: [{ event: "result", result: { conversation_id: "", status: "ERROR", error: words } }],
+    }, { session: null });
+    assert.match(got.text, /ended with status ERROR$/u);
+    got = await fails("gemini_unavailable", { code: 7, stderr: words, lines: [init()] }, { session: id });
+    assert.match(got.text, /agy failed: exit code 7$/u);
+    await fails("gemini_tool_activity", { hold: true, lines: [init(), step(words)] }, { session: id });
+    for (const args of [structured, { account }]) {
+      got = await call([{ lines: good }], { ...args, timeout_ms: 0 });
+      assert.equal(got.data.code, "gemini_unavailable");
+      assert.equal(got.log.length, 0);
+    }
+    got = await fails("gemini_unavailable", { hold: true, lines: [init()] }, { args: { timeout_ms: 1500 }, session: id });
+    assert.match(got.text, /timed out after 1500ms/u);
+
+    for (const [argument, value] of [
+      ["output_schema", "{}"], ["output_schema", []], ["output_schema", null], ["account", ""], ["account", 1],
+    ]) {
+      got = await call([plain], { [argument]: value });
+      assert.equal(got.data.code, "invalid_arguments");
+      assert.equal(got.data.issues[0].argument, argument);
+      assert.equal(got.log.length, 0);
+    }
+    rmSync(cli);
+    got = await call([plain], structured);
+    assert.equal(got.data.code, "gemini_unavailable");
+  },
+};
+
+let failure;
+try {
+  await cases[provider]();
+  assert.ok(!stderr.includes("reviewer@example.com"), "stderr names the account");
+} catch (error) {
+  failure = error;
+}
+await client.close().catch(() => {});
+if (failure) {
+  console.error(failure);
+  console.error(stderr.slice(-4_000));
+  process.exit(1);
+}
+EOF
+  status=$?
+  set -e
+
+  if [ "$status" -eq 0 ]; then
+    green "PASS: $label"
+    PASS=$((PASS + 1))
+  else
+    red "FAIL: $label (exit $status)"
+    cat "$output_file"
+    FAIL=$((FAIL + 1))
+  fi
+  rm -rf "$tmpdir"
+}
+
 # ── Helper: exercise one black-box HTTP daemon contract ──
 test_http_daemon_case() {
   local label="$1"
@@ -1240,6 +1813,10 @@ test_modern_stdio_provider \
   "modern stdio Gemini defaults to Neon and validates per-call models" "gemini" "gemini"
 test_modern_stdio_provider \
   "Gemini --model overrides the default in discovery and agy" "gemini" "gemini" "gemini-4-carbon-medium"
+test_provider_settings \
+  "claude_code reports its session, checks settings and can run once" "claude"
+test_provider_settings \
+  "gemini checks its account and returns structured output" "gemini"
 
 # ---------- Ping (all providers) ----------
 for p in claude gemini; do
@@ -1283,7 +1860,7 @@ test_claude_tools_schema "legacy claude_code keeps prompt and caller timeout com
   '(.result.tools | map(select(.name == "claude_code"))[0].inputSchema) as $s |
    ($s.additionalProperties == true) and
    ($s.required == ["prompt"]) and
-   (($s.properties | keys | sort) == ["model","prompt","timeout_ms"]) and
+   (($s.properties | keys | sort) == ["model","permission_modes","prompt","single_attempt","timeout_ms"]) and
    ($s.properties.model.default == "claude-opus-5-6") and
    ($s.properties.model.enum == ["claude-opus-5-6","claude-opus-5-5","claude-sonnet-5-5","claude-fable-5-2"]) and
    ($s.properties.timeout_ms.minimum == 1) and
@@ -1927,7 +2504,7 @@ const captureDir = process.env.MCP_STUB_CLAUDE_CAPTURE_DIR;
 const { spawn } = require("child_process");
 const base = path.join(captureDir, String(process.pid));
 const argv = process.argv.slice(2);
-const streaming = argv.includes("stream-json");
+const streaming = argv.includes("--input-format");
 fs.appendFileSync(process.env.MCP_AGENTS_TEST_CHILD_REGISTRY, `${process.pid}\n`);
 fs.writeFileSync(`${base}.json`, JSON.stringify({
   pid: process.pid,
@@ -2082,13 +2659,11 @@ const quotaResponse = () => {
       holder.unref();
       process.exit(code);
     }
-    if (streaming) {
-      if (Array.isArray(payload)) payload.forEach(emit);
-      else {
-        if (payload?.is_error === true) emit(apiError);
-        emit(payload);
-      }
-    } else emit(payload);
+    if (Array.isArray(payload)) payload.forEach(emit);
+    else {
+      if (payload?.is_error === true) emit(apiError);
+      emit(payload);
+    }
     fs.writeFileSync(`${base}.delivered`, "ready");
     if (prompt.includes("DESCENDANT") && model !== "default") {
       const holder = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
@@ -2120,6 +2695,10 @@ const finishReview = () => {
     type: "system",
     subtype: "init",
     session_id: `stub-${process.pid}`,
+    cwd: process.cwd(),
+    model: argv[argv.indexOf("--model") + 1],
+    permissionMode: "plan",
+    tools: ["Bash", "Read"],
   }));
   later(20, () => process.stdout.write("this is not json\n"));
   later(25, () => emit({
@@ -2566,6 +3145,7 @@ try {
       0,
     );
     await result(job.jobId);
+    data.futureOffset = await callTool("claude-result", { jobId: job.jobId, offset: 99 });
     await ping();
     data.lifecycleJobId = job.jobId;
     data.lifecycleTerminal = terminal;
@@ -3138,6 +3718,20 @@ let lateResume = null;
 const deletedThreads = new Set();
 const goals = new Map();
 const unsubscribedThreads = new Set();
+const ephemeralThreads = new Set();
+// Lets one scenario change what the stub reports between two calls.
+const overrides = () => {
+  try { return JSON.parse(fs.readFileSync(`${captureDir}/app-overrides.json`, "utf8")); }
+  catch { return {}; }
+};
+const refuseEphemeralGoal = (message) => {
+  if (!ephemeralThreads.has(message.params.threadId)) return false;
+  send({ id: message.id, error: {
+    code: -32600,
+    message: `ephemeral thread does not support goals: ${message.params.threadId}`,
+  } });
+  return true;
+};
 // Like real Codex, a paginated thread lists no history until it was resumed.
 const resumedThreads = new Set();
 const archivedThreads = new Set();
@@ -3650,12 +4244,17 @@ function onMessage(message) {
       break;
     }
     case "thread/start": {
+      if (overrides().threadError) {
+        send({ id: message.id, error: { code: -32600, message: overrides().threadError } });
+        break;
+      }
       const id = ["die-first", "early-die-first"].includes(mode)
         ? `thread-${spawnOrdinal}`
         : `thread-${++threadCounter}`;
-      const value = thread(id);
-      if (message.params.ephemeral) {
+      const value = { ...thread(id), ...overrides().thread };
+      if (message.params.ephemeral && !overrides().thread) {
         value.ephemeral = mode !== "daybreak-persistent";
+        ephemeralThreads.add(id);
       } else {
         fs.mkdirSync(`${process.env.CODEX_HOME}/sessions/stub`, { recursive: true });
         fs.writeFileSync(
@@ -3679,9 +4278,11 @@ function onMessage(message) {
           cwd: message.params.cwd,
           approvalPolicy: mode === "daybreak-approval" ? "on-request" : message.params.approvalPolicy || "never",
           approvalsReviewer: "user",
-          sandbox: message.params.ephemeral
-            ? { type: mode === "daybreak-writable" ? "workspaceWrite" : "readOnly" }
-            : message.params.sandbox || { type: "readOnly" },
+          sandbox: { type: mode === "daybreak-writable" ? "workspaceWrite" : {
+            "workspace-write": "workspaceWrite",
+            "danger-full-access": "dangerFullAccess",
+          }[message.params.sandbox] ?? "readOnly" },
+          ...overrides().start,
         });
         notify("thread/started", { thread: value });
       };
@@ -3691,6 +4292,10 @@ function onMessage(message) {
       break;
     }
     case "thread/resume":
+      if (overrides().threadError) {
+        send({ id: message.id, error: { code: -32600, message: overrides().threadError } });
+        break;
+      }
       if (archivedThreads.has(message.params.threadId)) {
         send({ id: message.id, error: {
           code: -32600,
@@ -3788,7 +4393,15 @@ function onMessage(message) {
       }
       break;
     }
+    case "config/read":
+      if (overrides().configError) {
+        send({ id: message.id, error: { code: -32603, message: 'line 3: token = "PRIVATE-WORDS"' } });
+        break;
+      }
+      respond(message.id, overrides().config ?? { config: {}, origins: {}, layers: [] });
+      break;
     case "thread/goal/set": {
+      if (refuseEphemeralGoal(message)) break;
       const previous = goals.get(message.params.threadId);
       const goal = {
         threadId: message.params.threadId,
@@ -3805,6 +4418,7 @@ function onMessage(message) {
       break;
     }
     case "thread/goal/get":
+      if (refuseEphemeralGoal(message)) break;
       if (mode === "goal-get-error") {
         send({ id: message.id, error: { code: -32603, message: "goal store exploded" } });
         break;
@@ -3997,6 +4611,7 @@ EOF
 
 write_codex_app_server_driver() {
   cat >"$1/app-driver.mjs" <<'EOF'
+import assert from "node:assert/strict";
 import fs from "node:fs";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -4021,6 +4636,16 @@ if (scenario === "retention-journal") {
     status: { type: "idle" },
     startedAt: "2000-01-01T00:00:00.000Z",
   })}\n`);
+}
+const restrictionPath = (threadId) => {
+  const id = threadId.replaceAll("-", "");
+  return `${durableRoot}/thread-restrictions/${createHash("sha256").update(id).digest("hex")}.json`;
+};
+if (scenario === "retention-newer") {
+  fs.mkdirSync(`${durableRoot}/thread-restrictions`, { recursive: true });
+  for (const id of ["thread-expired", "thread-kept"]) {
+    fs.writeFileSync(restrictionPath(id), JSON.stringify({ version: 1, threadId: id, cwd: stubDir }));
+  }
 }
 const stubMode = {
   "queued-interaction": "approval",
@@ -5808,6 +6433,7 @@ try {
     data.list = await call("codex-thread-list", { limit: 5 });
     await sleep(300);
     data.journalExists = fs.existsSync(retentionJournal);
+    data.restrictions = ["thread-expired", "thread-kept"].map((id) => fs.existsSync(restrictionPath(id)));
   } else if (scenario === "stale-race") {
     await mcpInitialize();
     const slot = process.env.MCP_STUB_RACE_SLOT || String(process.pid);
@@ -5836,6 +6462,262 @@ try {
     await mcpInitialize();
     data.first = await call("codex", initialArgs("authenticate"));
     data.second = await call("codex", initialArgs("must be latched"));
+  } else if (scenario === "session-settings") {
+    await mcpInitialize();
+    const cwd = `${stubDir}/workspace`;
+    const override = (value = {}) =>
+      fs.writeFileSync(`${stubDir}/app-overrides.json`, JSON.stringify(value));
+    const sent = (method) => readJsonl(`${stubDir}/app-stdin.jsonl`)
+      .filter((message) => message.method === method).map((message) => message.params);
+    // Each call reports its structured result and only the requests it caused.
+    const run = async (name, args) => {
+      const methods = ["config/read", "thread/start", "thread/resume", "thread/fork", "turn/start"];
+      const before = methods.map((method) => sent(method).length);
+      const { result, error } = await call(name, args);
+      const requests = Object.fromEntries(methods.map((method, index) =>
+        [method, sent(method).slice(before[index])]));
+      return { data: result?.structuredContent, isError: result?.isError === true, error, requests };
+    };
+    const codex = (args = {}) => run("codex", { ...initialArgs(), ...args });
+    const session = (id, overridden = {}) => ({
+      provider: "codex", id, cwd, sandbox: "read-only", approvalPolicy: "never", ephemeral: false, ...overridden,
+    });
+
+    // Without the new arguments nothing changes but the reported session.
+    let got = await codex();
+    assert.deepEqual(got.data.session, session("thread-1"));
+    assert.equal(got.requests["config/read"].length, 0);
+    assert.equal(got.requests["thread/start"][0].ephemeral, false);
+    assert.equal(Object.hasOwn(got.requests["thread/start"][0].config, "mcp_servers"), false);
+    override({ start: { model: "gpt-5.6-terra", cwd: "/", sandbox: { type: "workspaceWrite" }, approvalPolicy: "on-request" } });
+    got = await codex();
+    assert.equal(got.data.content, "APP_SERVER_OK");
+    assert.deepEqual(got.data.session, session("thread-2", {
+      cwd: "/", sandbox: "workspace-write", approvalPolicy: "on-request",
+    }));
+    override({ start: { cwd: null, sandbox: null, approvalPolicy: null }, thread: { ephemeral: null } });
+    got = await codex();
+    assert.deepEqual(got.data.session, session("thread-3", {
+      cwd: null, sandbox: null, approvalPolicy: null, ephemeral: null,
+    }));
+    override();
+
+    got = await codex({ ephemeral: true, sandbox: "workspace-write" });
+    assert.equal(got.data.content, "APP_SERVER_OK");
+    assert.deepEqual(got.data.session, session("thread-4", { ephemeral: true, sandbox: "workspace-write" }));
+    assert.equal(got.requests["thread/start"][0].ephemeral, true);
+    assert.equal(got.requests["config/read"].length, 0);
+
+    // Every project layer counts, an untrusted one too, and each entry is valid alone.
+    const project = (mcp_servers, extra = {}) =>
+      ({ name: { type: "project", dotCodexFolder: "/x/.codex" }, version: "1", config: { mcp_servers }, ...extra });
+    const user = { name: { type: "user", file: "/u" }, version: "1", config: { mcp_servers: { mine: { command: "mine" } } } };
+    const layers = [
+      project({ near: { url: "http://127.0.0.1:1/mcp" }, shared: { enabled: true } }),
+      project({ shared: { command: "far", args: ["x"] } }),
+      project({ "dotted.name": { command: "dot" } }, { disabledReason: "untrusted" }),
+      user,
+    ];
+    const off = {
+      near: { enabled: false, url: "http://127.0.0.1:1/mcp" },
+      shared: { enabled: false, command: "far" },
+      "dotted.name": { enabled: false, command: "dot" },
+    };
+    override({ config: { config: {}, origins: {}, layers } });
+    const alone = { project_mcp_servers: false };
+    got = await codex(alone);
+    assert.equal(got.data.content, "APP_SERVER_OK");
+    assert.deepEqual(got.requests["config/read"], [{ cwd, includeLayers: true }]);
+    assert.deepEqual(got.requests["thread/start"][0].config, { model_reasoning_effort: "high", mcp_servers: off });
+    assert.equal(got.requests["thread/start"][0].ephemeral, false);
+    const threadId = got.data.threadId;
+    // Codex forgets a thread's overrides when it unloads the thread.
+    got = await run("codex-reply", { threadId, prompt: "again" });
+    assert.deepEqual(got.requests["thread/resume"][0].config, { mcp_servers: off });
+    assert.equal(got.data.session, undefined);
+    // A copy could lose the setting, so there is none.
+    const target = { type: "uncommittedChanges" };
+    for (const [name, args] of [["codex-thread-fork", {}], ["codex-review", { target, delivery: "detached" }]]) {
+      got = await run(name, { threadId, ...args });
+      assert.equal(got.data.code, "codex_project_mcp_servers_not_disabled", name);
+      for (const method of ["thread/fork", "thread/resume"]) assert.equal(got.requests[method].length, 0);
+      got = await run(name, { threadId: "thread-1", ...args });
+      assert.equal(got.isError, false, name);
+    }
+    got = await run("codex-review", { threadId, target: { type: "uncommittedChanges" } });
+    assert.deepEqual(got.requests["thread/resume"][0].config, { mcp_servers: off });
+    got = await run("codex-reply", { threadId: "thread-1", prompt: "again" });
+    assert.equal(Object.hasOwn(got.requests["thread/resume"][0], "config"), false);
+    got = await codex({ project_mcp_servers: true });
+    assert.equal(got.requests["config/read"].length, 0);
+
+    // The setting is stored with the thread, so a later bridge applies it too.
+    const record = JSON.parse(fs.readFileSync(restrictionPath(threadId), "utf8"));
+    assert.deepEqual(record, { version: 1, threadId, cwd });
+    assert.equal(fs.statSync(restrictionPath(threadId)).mode & 0o777, 0o600);
+    assert.equal(fs.existsSync(restrictionPath("thread-1")), false);
+    const elsewhere = { version: 1, threadId: "thread-elsewhere", cwd };
+    fs.writeFileSync(restrictionPath("thread-elsewhere"), JSON.stringify(elsewhere));
+    got = await run("codex-reply", { threadId: "thread-elsewhere", prompt: "again" });
+    assert.deepEqual(got.requests["thread/resume"][0].config, { mcp_servers: off });
+    // Codex takes any spelling of a thread ID.
+    got = await run("codex-reply", { threadId: threadId.toUpperCase(), prompt: "again" });
+    assert.deepEqual(got.requests["thread/resume"][0].config, { mcp_servers: off });
+    // An unreadable record never means "no restriction".
+    for (const broken of ["{", "{}", { cwd: "relative" }, { version: 2 }, { threadId: "thread-1" }]) {
+      fs.writeFileSync(restrictionPath("thread-elsewhere"),
+        typeof broken === "string" ? broken : JSON.stringify({ ...elsewhere, ...broken }));
+      for (const [name, args, method] of [
+        ["codex-reply", { prompt: "again" }, "thread/resume"],
+        ["codex-review", { target: { type: "uncommittedChanges" } }, "thread/resume"],
+        ["codex-thread-fork", {}, "thread/fork"],
+      ]) {
+        got = await run(name, { threadId: "thread-elsewhere", ...args });
+        assert.equal(got.data.code, "codex_project_mcp_servers_not_disabled", name);
+        assert.equal(got.requests[method].length, 0);
+        assert.equal(got.requests["turn/start"].length, 0);
+      }
+    }
+    fs.rmSync(restrictionPath("thread-elsewhere"));
+    fs.chmodSync(`${durableRoot}/thread-restrictions`, 0o500);
+    got = await codex(alone);
+    fs.chmodSync(`${durableRoot}/thread-restrictions`, 0o700);
+    assert.equal(got.data.code, "codex_project_mcp_servers_not_disabled");
+    assert.equal(got.requests["turn/start"].length, 0);
+    got = await codex({ ...alone, ephemeral: true });
+    assert.equal(got.data.content, "APP_SERVER_OK");
+    assert.equal(fs.existsSync(restrictionPath(got.data.threadId)), false);
+
+    // Nothing to disable is not an error; servers that stay enabled are.
+    override({ config: { config: {}, origins: {}, layers: [user] } });
+    got = await codex(alone);
+    assert.equal(got.data.content, "APP_SERVER_OK");
+    assert.equal(Object.hasOwn(got.requests["thread/start"][0].config, "mcp_servers"), false);
+    const managed = (type, server) => ({ name: { type }, version: "1", config: { mcp_servers: { shared: server } } });
+    // The first managed layer that says whether a server is enabled decides.
+    const fromMdm = (enabled) => managed("legacyManagedConfigTomlFromMdm", { enabled });
+    const fromFile = (enabled) => managed("legacyManagedConfigTomlFromFile", { enabled });
+    for (const [value, code] of [
+      [{ config: { config: {} } }, "codex_project_mcp_servers_not_disabled"],
+      ...[{ config: null }, { config: [] }, { config: { mcp_servers: "x" } }, { config: { mcp_servers: [] } }, { name: {} }].map((broken) =>
+        [{ config: { config: {}, layers: [{ ...layers[0], ...broken }] } }, "codex_project_mcp_servers_not_disabled"]),
+      [{ config: { config: {}, layers: [managed("legacyManagedConfigTomlFromFile", { enabled: true }), ...layers] } },
+        "codex_project_mcp_servers_not_disabled"],
+      [{ config: { config: {}, layers: [managed("legacyManagedConfigTomlFromMdm", { enabled: true }), ...layers] } },
+        "codex_project_mcp_servers_not_disabled"],
+      [{ config: { config: {}, layers: [fromMdm(true), fromFile(false), ...layers] } },
+        "codex_project_mcp_servers_not_disabled"],
+      [{ configError: true }, "codex_project_mcp_servers_not_disabled"],
+    ]) {
+      override(value);
+      got = await codex(alone);
+      assert.equal(got.isError, true);
+      assert.equal(got.data.code, code);
+      assert.doesNotMatch(got.data.message, /PRIVATE-WORDS/u);
+      assert.equal(got.requests["thread/start"].length, 0);
+    }
+    // Codex can read the broken config of an undecided project as an empty layer
+    // and only refuse it once the thread starts.
+    const faulty = { config: { config: {}, layers: [project({}, { disabledReason: "undecided" })] },
+      threadError: 'failed to load configuration: 3 | token = "PRIVATE-WORDS"' };
+    for (const [name, args] of [["codex", { ...initialArgs(), ...alone }], ["codex-reply", { threadId, prompt: "again" }]]) {
+      override(faulty);
+      got = await run(name, args);
+      assert.equal(got.data.code, "codex_project_mcp_servers_not_disabled", name);
+      assert.doesNotMatch(got.data.message, /PRIVATE-WORDS/u);
+      override({ ...faulty, threadError: "no such model" });
+      got = await run(name, args);
+      assert.equal(got.data.code, "codex_app_server_error", name);
+      assert.match(got.data.message, /no such model/u);
+    }
+    for (const first of [[managed("legacyManagedConfigTomlFromFile", { command: "x" })], [fromMdm(false), fromFile(true)]]) {
+      override({ config: { config: {}, layers: [...first, ...layers] } });
+      got = await codex(alone);
+      assert.equal(got.isError, false);
+    }
+
+    // A setting Codex answers differently, or not at all, starts no turn.
+    const both = { ephemeral: true, project_mcp_servers: false };
+    for (const [value, name] of [
+      [{ start: { cwd: "/" } }, "working directory"], [{ start: { cwd: null } }, "working directory"],
+      [{ start: { sandbox: { type: "workspaceWrite" } } }, "sandbox"], [{ start: { sandbox: null } }, "sandbox"],
+      [{ start: { approvalPolicy: "on-request" } }, "approval policy"], [{ start: { approvalPolicy: null } }, "approval policy"],
+      [{ start: { model: "gpt-5.6-terra" } }, "model"], [{ start: { model: null } }, "model"],
+      [{ thread: { ephemeral: false } }, "ephemeral setting"], [{ thread: { ephemeral: null } }, "ephemeral setting"],
+    ]) {
+      for (const args of [both, name === "ephemeral setting" ? { ephemeral: true } : alone]) {
+        override({ config: { config: {}, layers }, ...value, ...(args === alone ? {} : { thread: { ephemeral: true, ...value.thread } }) });
+        got = await codex(args);
+        assert.equal(got.data?.code, "codex_settings_mismatch", JSON.stringify([value, args, got.data]));
+        assert.ok(got.data.message.includes(`requested ${name}.`), got.data.message);
+        assert.match(got.data.session.id, /^thread-/u);
+        assert.equal(got.data.modelSettings.reportedBy, "thread_start");
+        assert.equal(got.requests["thread/start"].length, 1);
+        assert.equal(got.requests["turn/start"].length, 0);
+        assert.ok(await waitFor(() => unsubscribesNow(got.data.session.id) === 1), "thread stays subscribed");
+      }
+    }
+    // The same directory under another name is no difference.
+    override();
+    fs.symlinkSync(cwd, `${stubDir}/workspace-link`);
+    override({ start: { cwd: fs.realpathSync(cwd) } });
+    got = await codex({ ephemeral: true, cwd: `${stubDir}/workspace-link` });
+    assert.equal(got.data.content, "APP_SERVER_OK");
+    assert.equal(got.data.session.cwd, fs.realpathSync(cwd));
+    override();
+
+    // Codex itself refuses a goal on an ephemeral thread; the session is still named.
+    got = await codex({ ephemeral: true, goal: "ship" });
+    assert.match(got.data.message, /does not support goals/u);
+    assert.equal(got.data.session.ephemeral, true);
+    assert.equal(got.requests["turn/start"].length, 0);
+
+    // Jobs report the session from their start answer to their result.
+    const started = await run("codex-start", { ...initialArgs(), ephemeral: true });
+    const { jobId } = started.data;
+    const expected = session(started.data.session.id, { ephemeral: true });
+    assert.deepEqual(started.data.session, expected);
+    let status = (await run("codex-status", { jobId, cursor: 0, wait_ms: 0 })).data;
+    while (status.state === "running") {
+      assert.deepEqual(status.session, expected);
+      status = (await run("codex-status", { jobId, cursor: status.cursor, wait_ms: 500 })).data;
+    }
+    assert.equal(status.state, "completed");
+    assert.deepEqual(status.session, expected);
+    assert.deepEqual((await run("codex-result", { jobId })).data.session, expected);
+    got = await run("codex-status", { jobId, cursor: status.cursor + 1 });
+    assert.equal(got.data.code, "status_cursor_ahead");
+    assert.deepEqual(got.data.session, expected);
+    got = await run("codex-result", { jobId, offset: 999 });
+    assert.equal(got.data.code, "result_offset_out_of_range");
+    assert.deepEqual(got.data.session, expected);
+    assert.deepEqual((await run("codex-commentary", { jobId })).data.session, expected);
+    got = await run("codex-commentary", { jobId, offset: 999_999 });
+    assert.equal(got.data.code, "commentary_offset_out_of_range");
+    assert.deepEqual(got.data.session, expected);
+    override({ start: { model: "gpt-5.6-terra" }, config: { config: {}, layers } });
+    const refused = await run("codex-start", { ...initialArgs(), ...alone });
+    assert.equal(refused.data.code, "codex_settings_mismatch");
+    assert.match(refused.data.session.id, /^thread-/u);
+    for (const name of ["codex-status", "codex-result"]) {
+      got = await run(name, { jobId: refused.data.jobId, ...(name === "codex-status" ? { cursor: 0 } : {}) });
+      assert.equal(got.data.code, "codex_settings_mismatch");
+      assert.deepEqual(got.data.session, refused.data.session);
+    }
+    override();
+
+    for (const argument of ["ephemeral", "project_mcp_servers"]) {
+      for (const value of ["true", null, 0]) {
+        got = await codex({ [argument]: value });
+        assert.equal(got.error?.code, -32602);
+      }
+      got = await run("codex-reply", { threadId, prompt: "x", [argument]: true });
+      assert.equal(got.error?.code, -32602);
+    }
+    data.done = true;
+  } else if (scenario === "restricted-start") {
+    await mcpInitialize();
+    data.call = await call("codex", { ...initialArgs("hello"), project_mcp_servers: false });
   } else if (scenario === "effort-default") {
     await mcpInitialize();
     const { model, model_reasoning_effort, ...unpinned } = initialArgs("hello");
@@ -5882,12 +6764,12 @@ if (closeInfo.signal === "timeout") {
   await sleep(50);
 }
 
-const readJsonl = (file) => {
+function readJsonl(file) {
   if (!fs.existsSync(file)) return [];
   return fs.readFileSync(file, "utf8").split("\n").filter(Boolean).map((line) => {
     try { return JSON.parse(line); } catch { return { raw: line }; }
   });
-};
+}
 process.stdout.write(`${JSON.stringify({
   scenario,
   serverDir,
@@ -7123,7 +8005,7 @@ EOF
 }
 
 test_codex_app_bridge_restart() {
-  local label="$1" tmpdir first second first_status second_status ok
+  local label="$1" servers="${2:-null}" tmpdir first second first_status second_status ok
   echo "--- $label ---"
   tmpdir=$(mktemp -d)
   mkdir -p "$tmpdir/real-codex-home" "$tmpdir/state" "$tmpdir/workspace"
@@ -7132,9 +8014,14 @@ test_codex_app_bridge_restart() {
   write_codex_app_server_stub "$tmpdir"
   write_codex_app_server_driver "$tmpdir"
 
+  if [ "$servers" != null ]; then
+    printf '{"config":{"config":{},"layers":[{"name":{"type":"project"},"config":{"mcp_servers":%s}}]}}' \
+      "$servers" > "$tmpdir/app-overrides.json"
+  fi
+
   set +e
   first=$($TIMEOUT_CMD 9 node "$tmpdir/app-driver.mjs" \
-    "$tmpdir" "$(pwd)" "normal" "" 2>/dev/null)
+    "$tmpdir" "$(pwd)" "$([ "$servers" = null ] && echo normal || echo restricted-start)" "" 2>/dev/null)
   first_status=$?
   second=$($TIMEOUT_CMD 9 node "$tmpdir/app-driver.mjs" \
     "$tmpdir" "$(pwd)" "restart-reply" "" 2>/dev/null)
@@ -7143,9 +8030,11 @@ test_codex_app_bridge_restart() {
 
   ok=1
   [ "$first_status" -eq 0 ] && [ "$second_status" -eq 0 ] || ok=0
-  printf '%s\n%s\n' "$first" "$second" | jq -s -e '
+  printf '%s\n%s\n' "$first" "$second" | jq -s -e --argjson servers "$servers" '
     (.[0].driverError == null) and (.[1].driverError == null) and
     (.[0].closeInfo.code == 0) and (.[1].closeInfo.code == 0) and
+    ([.[1].appRequests[] | select(.method == "thread/resume") | .params.config.mcp_servers] ==
+      [$servers | if . then map_values(. + {enabled:false}) else . end]) and
     (.[0].data.call.result.structuredContent.threadId == "thread-1") and
     (.[1].data.reply.result.structuredContent.threadId == "thread-1") and
     (.[1].appSpawns | length == 2) and
@@ -8647,9 +9536,16 @@ test_claude_job \
      (.state == "completed") and
      (.resultAvailable == true) and
      (.next.tool == "claude-result")) and
+   (.captures[0].meta as $meta |
+     [.data.lifecycleTerminal, .data.results[0], .data.futureCursor, .data.futureOffset] |
+     all(.result.structuredContent |
+       (.session == {
+         provider:"claude",id:"stub-\($meta.pid)",cwd:$meta.cwd,permissionMode:"plan",tools:["Bash","Read"]}) and
+       (.modelSettings == {model:{requested:"claude-opus-5-6",reported:"claude-opus-5-6",status:"confirmed"}}))) and
    (.data.futureCursor.result |
      (.isError == true) and
      (.structuredContent.code == "status_cursor_ahead")) and
+   (.data.futureOffset.result.structuredContent.code == "result_offset_out_of_range") and
    (.data.results[0].result |
      (.isError != true) and
      (.content[0].text == "CLAUDE_REVIEW_OK") and
@@ -8677,7 +9573,8 @@ test_claude_job \
      (arg_after($capture.meta.argv; "--model") == "claude-opus-5-6") and
      ($capture.meta.argv | index("--fallback-model") == null) and
      (arg_after($capture.meta.argv; "--effort") == "xhigh") and
-     (arg_after($capture.meta.argv; "--output-format") == "json") and
+     (arg_after($capture.meta.argv; "--output-format") == "stream-json") and
+     ($capture.meta.argv | index("--verbose") != null) and
      ($capture.meta.argv | index("--no-session-persistence") != null) and
      ($capture.meta.argv | index("--input-format") == null)) and
    (.data.legacy.result |
@@ -8933,7 +9830,8 @@ test_codex_app_case "A rejected mirrored provider key names its variable instead
 test_codex_app_case "A rejected OpenAI-provider login keeps the codex login remedy" \
   "provider-auth-openai" \
   '(.data.first.result.structuredContent.code == "codex_auth_invalidated") and
-   (.data.first.result.structuredContent.message | contains("codex login"))'
+   (.data.first.result.structuredContent.message | contains("codex login")) and
+   (.data.first.result.structuredContent.session.id == "thread-1")'
 
 test_codex_http_case "Daybreak HTTP confines the workspace and checks Blue on every call" "daybreak"
 test_codex_http_case "Codex HTTP rejects invalid project roots before MCP dispatch" \
@@ -9086,7 +9984,8 @@ test_codex_app_case "Codex tools expose closed curated App Server contracts" \
     ($t["codex-thread-list"].description |
       contains("private state database"))) and
    (($t.codex.inputSchema.properties | keys | sort) ==
-      ["allow_subagents","cwd","goal","model","model_reasoning_effort","prompt","sandbox"]) and
+      ["allow_subagents","cwd","ephemeral","goal","model","model_reasoning_effort","project_mcp_servers","prompt","sandbox"]) and
+   ($t["codex-start"].inputSchema == $t.codex.inputSchema) and
    ($t.codex.inputSchema.properties.model.enum == ["gpt-6.3-astra","gpt-5.6-terra"]) and
    ($t["codex-start"].inputSchema.properties.model == $t.codex.inputSchema.properties.model) and
    (($t["codex-reply"].inputSchema.properties | keys | sort) ==
@@ -9103,6 +10002,8 @@ test_codex_app_case "Codex initial calls map to thread/start and turn/start" \
   '(.data.call.result.isError != true) and
    (.data.call.result.content[0].text == "APP_SERVER_OK") and
    (.data.call.result.structuredContent == {threadId:"thread-1",content:"APP_SERVER_OK",
+      session:{provider:"codex",id:"thread-1",cwd:.appRequests[2].params.cwd,sandbox:"read-only",
+        approvalPolicy:"never",ephemeral:false},
       modelSettings:{reportedBy:"thread_start",
         model:{requested:"gpt-6.3-astra",reported:"gpt-6.3-astra",status:"confirmed"},
         reasoningEffort:{requested:"high",reported:"high",status:"confirmed"}}}) and
@@ -9127,6 +10028,9 @@ test_codex_app_case "Codex initial calls map to thread/start and turn/start" \
      (.threadId == "thread-1") and (.effort == "high") and
      (has("cyberAccessProgram") | not) and
      (.input == [{type:"text",text:"hello"}]))'
+
+test_codex_app_case "Codex calls report their session and refuse settings Codex did not confirm" \
+  "session-settings" '.data.done == true' "" "40"
 
 test_codex_app_case "Daybreak exposes only fresh calls and their lifecycle controls" \
   "daybreak-contract" \
@@ -9156,6 +10060,7 @@ test_codex_app_case "Daybreak verifies the selected model across pages and reque
    (.appSpawns[0].storage | all(. == null)) and
    (.data.call.result.structuredContent.modelSettings.cyberAccessProgram ==
       {requested:"daybreakBlue",reported:null,status:"unreported"}) and
+   (.data.call.result.structuredContent | has("session") | not) and
    (.appRequests | map(select(.method == "initialize").params.capabilities.experimentalApi) == [true]) and
    (.appRequests | map(select(.method == "model/list").params) |
      (map(.cursor) == [null,"blue-page"]) and all(.includeHidden == true)) and
@@ -9266,6 +10171,10 @@ test_codex_app_case "A failed Codex job still reports what it ran with" \
    (.data.status.result.structuredContent.modelSettings.reasoningEffort ==
       {requested:"high",reported:"high",status:"confirmed"}) and
    (.data.result.result.isError == true) and
+   (.data.result.result.structuredContent |
+      [.session,.modelSettings] | all(. != null)) and
+   (.data.result.result.structuredContent.session ==
+      .data.started.result.structuredContent.session) and
    (.data.result.result.structuredContent.modelSettings ==
       .data.started.result.structuredContent.modelSettings)' \
   "--codex_idle_timeout 0.1"
@@ -9998,6 +10907,9 @@ test_codex_app_case "Generation teardown discards unregistered completion state"
    (.data.second.result | tostring | contains("STALE_DEAD_RESULT") | not)'
 
 test_codex_app_bridge_restart \
+  "Codex replies leave the project's MCP servers out after a bridge restart" \
+  '{"local":{"command":"project-server"}}'
+test_codex_app_bridge_restart \
   "Durable sessions resume across fresh bridge processes"
 test_codex_app_cross_bridge_busy \
   "Shared leases reject a concurrent writer from another bridge"
@@ -10006,7 +10918,8 @@ test_codex_app_stale_lease_race \
 
 test_codex_app_case "Retention clears goals on a newer Codex version" \
   "retention-newer" \
-  '(.appSpawns[0].storage.goals.symlink == true) and
+  '(.data.restrictions == [false,true]) and
+   (.appSpawns[0].storage.goals.symlink == true) and
    ([.appRequests[] |
       select(.method == "thread/list" and .params.limit == 100) |
       .params | {archived,useStateDbOnly,sourceKinds}] == [
