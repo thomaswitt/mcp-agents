@@ -1495,7 +1495,7 @@ requests. Once it reports an authentication failure, the bridge stops.
 
 | Tool | Required arguments | Optional arguments |
 | --- | --- | --- |
-| `claude-start` | `prompt`, absolute `cwd` | `model` |
+| `claude-start` | `prompt`, absolute `cwd` | `model`, `shell` |
 | `claude-status` | `jobId`, `cursor` | `wait_ms` |
 | `claude-result` | `jobId` | `offset` |
 | `claude-cancel` | `jobId` | — |
@@ -1526,9 +1526,18 @@ quota switch, any empty-result retry stays on the retry model.
 Background reviews run as leaf reviewers. They keep project instructions and
 repository context but disable
 hooks, subagents, skills, slash commands, external MCP servers, and mutation
-tools. Only `Read`, `Glob`, `Grep`, and plan-mode read-only `Bash` inspection
-are available. The leaf instruction also forbids test execution, installs,
-delegation, and external side effects.
+tools. Only `Read`, `Glob`, `Grep`, and `Bash` in plan mode are available. The
+leaf instruction limits `Bash` to read-only inspection and also forbids test
+execution, installs, delegation, and external side effects.
+
+Plan mode does not limit `Bash` to reading. It can still run a command such as
+`python3 -c …`, and with hooks disabled no command guard of the project runs. For
+a job that must change nothing, pass `"shell": false` to `claude-start`. Claude
+then starts with only `Glob`, `Grep`, and `Read`, and `session.tools` shows what
+the CLI reported. If it still names `Bash`, the bridge stops the job, discards
+any answer and returns `claude_settings_mismatch` from `claude-status` and
+`claude-result`. The CLI already has the prompt by then, so a command may have
+run. The default is `true`.
 
 Intermediate model output, tool inputs and results, paths, and reasoning are
 not forwarded through MCP. Only sanitized phase status, the final verdict, and

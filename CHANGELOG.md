@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.57.0] - 2026-12-29
+
+### Added
+
+- `claude-start` accepts `shell: false` to start Claude without `Bash`, with
+  only `Glob`, `Grep` and `Read`. If the CLI still reports `Bash`, the job is
+  stopped, its answer is discarded and `claude-status` and `claude-result`
+  return `claude_settings_mismatch`. Without the argument nothing changes.
+
+### Fixed
+
+- The documentation called `Bash` in background reviews read-only. Plan mode does
+  not limit it to reading, only the instructions do.
+
 ## [0.56.0] - 2026-12-29
 
 ### Added

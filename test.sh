@@ -1837,7 +1837,9 @@ test_claude_tools_schema "Claude job tools expose closed operational schemas" \
    (($t["claude-start"].inputSchema |
       (.additionalProperties == false) and
       (.required == ["prompt","cwd"]) and
-      ((.properties | keys | sort) == ["cwd","model","prompt"]) and
+      ((.properties | keys | sort) == ["cwd","model","prompt","shell"]) and
+      (.properties.shell.type == "boolean") and
+      (.properties.shell.default == true) and
       (.properties.model.default == "claude-opus-5-6") and
       (.properties.model.enum == ["claude-opus-5-6","claude-opus-5-5","claude-sonnet-5-5","claude-fable-5-2"]) and
       (.properties.cwd.type == "string")) and
@@ -2691,6 +2693,15 @@ const finishReview = () => {
     return;
   }
 
+  if (prompt.startsWith("BASH_ANYWAY")) {
+    // The answer arrives together with the settings, before a stop can reach the CLI.
+    process.stdout.write([
+      { type: "system", subtype: "init", session_id: `stub-${process.pid}`, tools: ["Bash", "Glob", "Grep", "Read"] },
+      { type: "result", subtype: "success", is_error: false, result: "SENTINEL_UNCHECKED_ANSWER" },
+    ].map((event) => `${JSON.stringify(event)}\n`).join(""));
+    return;
+  }
+
   later(5, () => emitSplit({
     type: "system",
     subtype: "init",
@@ -2698,7 +2709,7 @@ const finishReview = () => {
     cwd: process.cwd(),
     model: argv[argv.indexOf("--model") + 1],
     permissionMode: "plan",
-    tools: ["Bash", "Read"],
+    tools: argv[argv.indexOf("--tools") + 1].split(","),
   }));
   later(20, () => process.stdout.write("this is not json\n"));
   later(25, () => emit({
@@ -2923,8 +2934,8 @@ const callTool = (name, args, id, meta) => request(
   id,
 );
 const structured = (frame) => frame?.result?.structuredContent;
-const startJob = async (prompt, model) => {
-  const frame = await callTool("claude-start", { prompt, cwd: serverDir, model });
+const startJob = async (prompt, model, shell) => {
+  const frame = await callTool("claude-start", { prompt, cwd: serverDir, model, shell });
   data.starts.push(frame);
   const jobId = structured(frame)?.jobId;
   if (typeof jobId !== "string" || !jobId) {
@@ -3171,6 +3182,11 @@ try {
       cwd: serverDir,
       timeout_ms: 1,
     }));
+    data.invalid.push(await callTool("claude-start", {
+      prompt: "NORMAL",
+      cwd: serverDir,
+      shell: "false",
+    }));
     data.invalid.push(await callTool("claude-status", {
       jobId: "missing-cursor",
     }));
@@ -3242,6 +3258,16 @@ try {
     const job = await startJob("EMPTY_THEN_OK");
     data.retryTerminal = await statusUntilTerminal(job.jobId, job.cursor);
     data.retryResult = await result(job.jobId);
+  } else if (scenario === "shell-off") {
+    // The empty first answer proves that a retry keeps the setting.
+    const job = await startJob("EMPTY_THEN_OK", undefined, false);
+    data.shellTerminal = await statusUntilTerminal(job.jobId, job.cursor);
+    data.shellResult = await result(job.jobId);
+  } else if (scenario === "shell-mismatch") {
+    const job = await startJob("BASH_ANYWAY", undefined, false);
+    data.shellTerminal = await statusUntilTerminal(job.jobId, job.cursor);
+    data.shellResult = await result(job.jobId);
+    await ping();
   } else if (scenario === "provider-error") {
     const job = await startJob("PROVIDER_ERROR");
     data.providerErrorTerminal = await statusUntilTerminal(
@@ -9988,7 +10014,8 @@ test_claude_job \
        (contains("leaf, read-only code reviewer") and
         contains("do not delegate") and
         contains("do not") and
-        contains("run tests"))) and
+        contains("run tests") and
+        contains("Bash is permitted only for read-only repository inspection."))) and
      ($capture.meta.argv | index("--no-session-persistence") != null) and
      ($capture.meta.argv | index("--verbose") != null) and
      ($capture.meta.argv | index("--disable-slash-commands") != null) and
@@ -10019,7 +10046,7 @@ test_claude_job \
      [.data.lifecycleTerminal, .data.results[0], .data.futureCursor, .data.futureOffset] |
      all(.result.structuredContent |
        (.session == {
-         provider:"claude",id:"stub-\($meta.pid)",cwd:$meta.cwd,permissionMode:"plan",tools:["Bash","Read"]}) and
+         provider:"claude",id:"stub-\($meta.pid)",cwd:$meta.cwd,permissionMode:"plan",tools:["Bash","Glob","Grep","Read"]}) and
        (.modelSettings == {model:{requested:"claude-opus-5-6",reported:"claude-opus-5-6",status:"confirmed"}}))) and
    (.data.futureCursor.result |
      (.isError == true) and
@@ -10065,7 +10092,7 @@ test_claude_job \
   "Claude tools reject invalid models and malformed job arguments locally" \
   "invalid" \
   '(.captures | length == 0) and
-   (.data.invalid | length == 6) and
+   (.data.invalid | length == 7) and
    (.data.invalid[0:2] | all(.result.structuredContent.issues[0].argument == "model")) and
    (.data.invalid | all(
      (.result.isError == true) and
@@ -10073,6 +10100,7 @@ test_claude_job \
    ([.data.invalid[].result.structuredContent.issues[].argument] |
      (index("cwd") != null) and
      (index("timeout_ms") != null) and
+     (index("shell") != null) and
      (index("cursor") != null) and
      (index("wait_ms") != null)) and
    (.data.pings[-1].result.content[0].text == "pong")'
@@ -10127,6 +10155,40 @@ test_claude_job \
    (.data.followupTerminal.result.structuredContent.state == "completed") and
    ([.data.results[] |
      select(.result.structuredContent.text == "CLAUDE_REVIEW_OK")] | length == 1) and
+   (.data.pings[-1].result.content[0].text == "pong")'
+
+test_claude_job \
+  "Claude background review without shell starts every attempt without Bash" \
+  "shell-off" \
+  'def arg_after($argv; $flag):
+     $argv[(($argv | index($flag)) + 1)];
+   (.captures | length == 2) and
+   (.captures | all(.meta.argv |
+     (arg_after(.; "--tools") == "Glob,Grep,Read") and
+     (arg_after(.; "--permission-mode") == "plan") and
+     (arg_after(.; "--append-system-prompt") |
+       (contains("leaf, read-only code reviewer") and
+        (contains("Bash") | not))))) and
+   ([.data.shellTerminal, .data.shellResult] | all(.result |
+     (.isError != true) and
+     (.structuredContent.state == "completed") and
+     (.structuredContent.session.tools == ["Glob","Grep","Read"]) and
+     (.structuredContent | has("code") | not))) and
+   (.data.shellResult.result.content[0].text == "CLAUDE_RETRY_OK")'
+
+test_claude_job \
+  "Claude background review without shell fails when the CLI still reports Bash" \
+  "shell-mismatch" \
+  '(.captures | length == 1) and
+   (.captures[0].signals | index("CONTROL_INTERRUPT") != null) and
+   (.captures[0].alive == false) and
+   ([.data.shellTerminal, .data.shellResult] | all(.result.structuredContent |
+     (.code == "claude_settings_mismatch") and
+     (.state == "failed") and
+     (.resultAvailable == false) and
+     (.session.tools == ["Bash","Glob","Grep","Read"]))) and
+   (.data.shellResult.result.isError == true) and
+   ((.frames | tostring) | contains("SENTINEL_") | not) and
    (.data.pings[-1].result.content[0].text == "pong")'
 
 test_claude_job \
