@@ -3719,6 +3719,8 @@ const deletedThreads = new Set();
 const goals = new Map();
 const unsubscribedThreads = new Set();
 const ephemeralThreads = new Set();
+// A thread keeps the config it was loaded with while it stays subscribed.
+const loadedConfigs = new Map();
 // Lets one scenario change what the stub reports between two calls.
 const overrides = () => {
   try { return JSON.parse(fs.readFileSync(`${captureDir}/app-overrides.json`, "utf8")); }
@@ -4250,8 +4252,9 @@ function onMessage(message) {
       }
       const id = ["die-first", "early-die-first"].includes(mode)
         ? `thread-${spawnOrdinal}`
-        : `thread-${++threadCounter}`;
+        : overrides().threadId ?? `thread-${++threadCounter}`;
       const value = { ...thread(id), ...overrides().thread };
+      loadedConfigs.set(id, message.params.config);
       if (message.params.ephemeral && !overrides().thread) {
         value.ephemeral = mode !== "daybreak-persistent";
         ephemeralThreads.add(id);
@@ -4333,13 +4336,16 @@ function onMessage(message) {
         break;
       }
       resumedThreads.add(message.params.threadId);
+      if (!loadedConfigs.has(message.params.threadId)) {
+        loadedConfigs.set(message.params.threadId, message.params.config);
+      }
       respond(message.id, {
         thread: mode === "resume-oversized" ||
           (mode === "resume-history-oversized" && !message.params.excludeTurns)
           ? { ...thread(message.params.threadId), turns: [{ id: "turn-old", items: [{
             type: "agentMessage", id: "item-old", text: "x".repeat(11 * 1024 * 1024),
           }] }] }
-          : thread(message.params.threadId),
+          : { ...thread(message.params.threadId), ...overrides().resumed },
         // Neither value is a wrapper default, so a reply proves the read-back.
         model: "gpt-5.6-terra",
         modelProvider: "openai",
@@ -4351,6 +4357,10 @@ function onMessage(message) {
       });
       break;
     case "turn/start":
+      if (overrides().turnError) {
+        send({ id: message.id, error: { code: -32600, message: "turn refused" } });
+        break;
+      }
       if (mode === "daybreak-denied") {
         send({ id: message.id, error: { code: -32600, message: "Daybreak access denied" } });
         break;
@@ -4400,8 +4410,38 @@ function onMessage(message) {
       }
       respond(message.id, overrides().config ?? { config: {}, origins: {}, layers: [] });
       break;
+    case "hooks/list": {
+      if (overrides().hooksError) {
+        send({ id: message.id, error: { code: -32600, message: "thread not found" } });
+        break;
+      }
+      // Like Codex, judge the declared hooks by the config the thread was loaded with.
+      const { features, hooks } = loadedConfigs.get(message.params.threadId) ?? {};
+      const decisions = new Map();
+      for (const [key, value] of Object.entries(hooks?.state ?? {})) {
+        decisions.set(key.trim(), { ...decisions.get(key.trim()), ...value });
+      }
+      const declared = features?.hooks ? overrides().hooks ?? {} : {};
+      if (declared.oversized) declared.answer = { data: "x".repeat(10 * 1024 * 1024) };
+      respond(message.id, declared.answer ?? { data: [{
+        cwd: workspace,
+        hooks: (declared.list ?? []).map((hook) => {
+          const decision = decisions.get(hook.key);
+          return {
+            enabled: decision?.enabled !== false,
+            trustStatus: !decision?.trusted_hash ? "untrusted" :
+              decision.trusted_hash === hook.currentHash ? "trusted" : "modified",
+            ...hook,
+          };
+        }),
+        warnings: declared.warnings ?? [],
+        errors: [],
+      }] });
+      break;
+    }
     case "thread/goal/set": {
       if (refuseEphemeralGoal(message)) break;
+      if (message.params.status && message.params.status === overrides().goalExit) process.exit(1);
       const previous = goals.get(message.params.threadId);
       const goal = {
         threadId: message.params.threadId,
@@ -4419,6 +4459,10 @@ function onMessage(message) {
     }
     case "thread/goal/get":
       if (refuseEphemeralGoal(message)) break;
+      if (overrides().goalsDisabled) {
+        send({ id: message.id, error: { code: -32600, message: "goals feature is disabled" } });
+        break;
+      }
       if (mode === "goal-get-error") {
         send({ id: message.id, error: { code: -32603, message: "goal store exploded" } });
         break;
@@ -4431,6 +4475,7 @@ function onMessage(message) {
       break;
     case "thread/unsubscribe":
       unsubscribedThreads.add(message.params.threadId);
+      loadedConfigs.delete(message.params.threadId);
       if (lateResume?.threadId === message.params.threadId) {
         const answer = lateResume;
         lateResume = null;
@@ -4919,6 +4964,33 @@ const initialArgs = (prompt = "hello") => ({
   model: "gpt-6.3-astra",
   model_reasoning_effort: "high",
 });
+// Shared by the scenarios that check a session's settings.
+const settingsTools = () => {
+  const cwd = `${stubDir}/workspace`;
+  const override = (value = {}) =>
+    fs.writeFileSync(`${stubDir}/app-overrides.json`, JSON.stringify(value));
+  const sent = () => readJsonl(`${stubDir}/app-stdin.jsonl`).filter((message) => message.method);
+  // Each call reports its structured result and only the requests it caused.
+  const run = async (name, args) => {
+    const before = sent().length;
+    const { result, error } = await call(name, args);
+    const caused = sent().slice(before);
+    const requests = Object.fromEntries([
+      "config/read", "thread/start", "thread/resume", "thread/fork", "turn/start", "review/start", "hooks/list",
+    ].map((method) =>
+      [method, caused.filter((message) => message.method === method).map((message) => message.params)]));
+    return {
+      data: result?.structuredContent, isError: result?.isError === true, error, requests,
+      order: caused.map((message) => [message.method, message.params?.status].filter(Boolean).join(" ")),
+    };
+  };
+  const codex = (args = {}) => run("codex", { ...initialArgs(), ...args });
+  const session = (id, overridden = {}) => ({
+    provider: "codex", id, cwd, sandbox: "read-only", approvalPolicy: "never", ephemeral: false,
+    projectHooks: null, ...overridden,
+  });
+  return { cwd, override, run, codex, session };
+};
 const daybreakArgs = { prompt: "hello", cwd: `${stubDir}/workspace`, model_reasoning_effort: "high" };
 const unsubscribesNow = (threadId) => {
   const file = `${stubDir}/app-stdin.jsonl`;
@@ -6464,24 +6536,7 @@ try {
     data.second = await call("codex", initialArgs("must be latched"));
   } else if (scenario === "session-settings") {
     await mcpInitialize();
-    const cwd = `${stubDir}/workspace`;
-    const override = (value = {}) =>
-      fs.writeFileSync(`${stubDir}/app-overrides.json`, JSON.stringify(value));
-    const sent = (method) => readJsonl(`${stubDir}/app-stdin.jsonl`)
-      .filter((message) => message.method === method).map((message) => message.params);
-    // Each call reports its structured result and only the requests it caused.
-    const run = async (name, args) => {
-      const methods = ["config/read", "thread/start", "thread/resume", "thread/fork", "turn/start"];
-      const before = methods.map((method) => sent(method).length);
-      const { result, error } = await call(name, args);
-      const requests = Object.fromEntries(methods.map((method, index) =>
-        [method, sent(method).slice(before[index])]));
-      return { data: result?.structuredContent, isError: result?.isError === true, error, requests };
-    };
-    const codex = (args = {}) => run("codex", { ...initialArgs(), ...args });
-    const session = (id, overridden = {}) => ({
-      provider: "codex", id, cwd, sandbox: "read-only", approvalPolicy: "never", ephemeral: false, ...overridden,
-    });
+    const { cwd, override, run, codex, session } = settingsTools();
 
     // Without the new arguments nothing changes but the reported session.
     let got = await codex();
@@ -6706,7 +6761,7 @@ try {
     }
     override();
 
-    for (const argument of ["ephemeral", "project_mcp_servers"]) {
+    for (const argument of ["ephemeral", "project_mcp_servers", "project_hooks"]) {
       for (const value of ["true", null, 0]) {
         got = await codex({ [argument]: value });
         assert.equal(got.error?.code, -32602);
@@ -6714,6 +6769,413 @@ try {
       got = await run("codex-reply", { threadId, prompt: "x", [argument]: true });
       assert.equal(got.error?.code, -32602);
     }
+    data.done = true;
+  } else if (scenario === "project-hooks") {
+    await mcpInitialize();
+    const { cwd, override, run, codex, session } = settingsTools();
+    const code = "codex_project_hooks_not_active";
+    const sourceHome = `${stubDir}/real-codex-home`;
+    // The user's own home counts under every name.
+    fs.symlinkSync(sourceHome, `${stubDir}/.codex`);
+    const decide = (state) => fs.writeFileSync(`${sourceHome}/config.toml`, [
+      'unrelated = "PRIVATE-WORDS"',
+      ...Object.entries(state).flatMap(([key, fields]) => [
+        `[hooks.state.${JSON.stringify(key)}]`,
+        ...Object.entries(fields).map(([name, value]) => `${name} = ${JSON.stringify(value)}`),
+      ]),
+    ].join("\n"));
+    const file = "/main checkout/.codex/hooks.json";
+    const [bash, stop, edit] = ["pre_tool_use:0:0", "stop:0:0", "pre_tool_use:0:1"].map((name) => `${file}:${name}`);
+    const nested = "/main checkout/sub/.codex/config.toml:stop:1:0";
+    const decisions = {
+      [bash]: { trusted_hash: "sha256:one" },
+      [stop]: { trusted_hash: "sha256:two", enabled: false },
+      [edit]: { trusted_hash: "sha256:old", enabled: false },
+      [nested]: { trusted_hash: "sha256:three", enabled: true },
+      [` ${file}:stop:1:0 `]: { trusted_hash: "sha256:four" },
+      [`${file}:stop:1:0`]: { enabled: true },
+    };
+    const config = (state = decisions) => ({ features: { hooks: true }, hooks: { state } });
+    decide({
+      ...decisions,
+      [`${sourceHome}/hooks.json:pre_tool_use:0:0`]: { trusted_hash: "sha256:user" },
+      [`${stubDir}/.codex/hooks.json:pre_tool_use:0:0`]: { trusted_hash: "sha256:user" },
+      [`${stubDir}/.codex/config.toml:stop:0:0`]: { trusted_hash: "sha256:user" },
+      "/other home/hooks.json:pre_tool_use:0:0": { trusted_hash: "sha256:user" },
+      "tool@market:sub/.codex/hooks.json:pre_tool_use:0:0": { trusted_hash: "sha256:plugin" },
+      "/main checkout/.codex/hooks.json": { trusted_hash: "sha256:none" },
+    });
+    const hook = (fields = {}) => ({
+      key: bash, eventName: "preToolUse", handlerType: "command", command: "guard", matcher: "Bash", sourcePath: file,
+      source: "project", isManaged: false, currentHash: "sha256:one", ...fields,
+    });
+    const declare = (list, more = {}) => override({ hooks: { list, ...more } });
+    const active = { event: "preToolUse", matcher: "Bash", active: true };
+    const on = { project_hooks: true };
+    const target = { type: "uncommittedChanges" };
+    // The steps of a call that decide when Codex may start work.
+    const steps = ({ order }) => order.filter((step) =>
+      /^(?:thread\/(?:resume|goal\/(?:set|clear))|hooks\/list|turn\/start|review\/start)/u.test(step));
+
+    // Without the argument nothing is passed on, asked or reported.
+    declare([hook()]);
+    for (const args of [{}, { project_hooks: false }]) {
+      const got = await codex(args);
+      assert.equal(got.data.content, "APP_SERVER_OK");
+      assert.equal(got.data.session.projectHooks, null);
+      assert.deepEqual(got.requests["thread/start"][0].config, { model_reasoning_effort: "high" });
+      assert.equal(got.requests["hooks/list"].length, 0);
+    }
+
+    // Only the project's hooks are listed, and one the user turned off is no obstacle.
+    declare([
+      hook(),
+      hook({ key: stop, matcher: null, eventName: "stop", currentHash: "sha256:two" }),
+      hook({ key: edit, matcher: "Edit", currentHash: "sha256:changed" }),
+      hook({ key: `${file}:stop:1:0`, eventName: "stop", matcher: "", currentHash: "sha256:four" }),
+      hook({ key: "u", source: "user", sourcePath: "/u/hooks.json" }),
+      hook({ key: "p", source: "plugin" }),
+      hook({ key: "s", source: "system", trustStatus: "managed" }),
+      hook({ key: `${stubDir}/.codex/hooks.json:pre_tool_use:0:0`, sourcePath: `${stubDir}/.codex/hooks.json` }),
+    ], { warnings: [
+      `loading hooks from both ${file} and /main checkout/.codex/config.toml; prefer a single representation for this layer`,
+      `running async SessionEnd hook synchronously in ${file}`,
+      `clamping SessionEnd hook timeout to 3s in ${file}`,
+      `ignoring additionalContextLimit for Stop hook in ${file}: this event cannot emit additionalContext`,
+      "skipping plugin hook in /plugins/x/hooks.json: failed to fingerprint plugin contents",
+    ] });
+    const listed = [active, { event: "stop", matcher: null, active: false },
+      { event: "preToolUse", matcher: "Edit", active: false }, { event: "stop", matcher: "", active: true }];
+    let got = await codex(on);
+    assert.equal(got.data.content, "APP_SERVER_OK", JSON.stringify(got.data));
+    assert.deepEqual(got.data.session, session("thread-3", { projectHooks: listed }));
+    assert.deepEqual(got.requests["thread/start"][0].config, { model_reasoning_effort: "high", ...config() });
+    assert.deepEqual(got.requests["hooks/list"], [{ threadId: "thread-3" }]);
+    assert.ok(got.order.indexOf("hooks/list") > got.order.indexOf("thread/start"));
+    assert.deepEqual(steps(got), ["hooks/list", "turn/start"]);
+    const { threadId } = got.data;
+    assert.deepEqual(JSON.parse(fs.readFileSync(restrictionPath(threadId), "utf8")),
+      { version: 2, threadId, cwd, serversOff: false, hooks: true });
+
+    // Codex forgets the setting when it unloads the thread. A changed hook counts
+    // as soon as the user has approved it.
+    const later = { [bash]: { trusted_hash: "sha256:new" } };
+    declare([hook({ currentHash: "sha256:new" })]);
+    got = await run("codex-reply", { threadId, prompt: "again" });
+    assert.equal(got.data.code, code);
+    assert.match(got.data.message, /preToolUse \(matcher "Bash", modified\)/u);
+    decide(later);
+    for (const [name, args, last] of [
+      ["codex-reply", { prompt: "again" }, "turn/start"], ["codex-review", { target }, "review/start"],
+    ]) {
+      got = await run(name, { threadId, ...args });
+      assert.equal(got.isError, false, JSON.stringify(got.data));
+      assert.deepEqual(got.requests["thread/resume"][0].config, config(later));
+      assert.deepEqual(steps(got), ["thread/resume", "hooks/list", last]);
+    }
+    got = await run("codex-reply", { threadId: "thread-1", prompt: "again" });
+    assert.equal(Object.hasOwn(got.requests["thread/resume"][0], "config"), false);
+    assert.equal(got.requests["hooks/list"].length, 0);
+    for (const [name, args] of [["codex-thread-fork", {}], ["codex-review", { target, delivery: "detached" }]]) {
+      got = await run(name, { threadId, ...args });
+      assert.equal(got.data.code, code, name);
+      for (const method of ["thread/fork", "thread/resume"]) assert.equal(got.requests[method].length, 0);
+    }
+
+    // Together with the other settings.
+    decide(decisions);
+    const layers = [{ name: { type: "project" }, version: "1", config: { mcp_servers: { near: { command: "near" } } } }];
+    const mcp_servers = { near: { command: "near", enabled: false } };
+    const both = { hooks: { list: [hook()] }, config: { config: {}, layers } };
+    override(both);
+    got = await codex({ ...on, ephemeral: true, project_mcp_servers: false, allow_subagents: true });
+    assert.equal(got.data.content, "APP_SERVER_OK", JSON.stringify(got.data));
+    assert.deepEqual(got.data.session.projectHooks, [active]);
+    assert.deepEqual(got.requests["thread/start"][0].config, {
+      model_reasoning_effort: "high", ...config(), mcp_servers,
+      features: { hooks: true, multi_agent: true }, agents: { enabled: true },
+    });
+    assert.equal(fs.existsSync(restrictionPath(got.data.threadId)), false);
+    got = await codex({ ...on, project_mcp_servers: false });
+    const bothId = got.data.threadId;
+    assert.equal(JSON.parse(fs.readFileSync(restrictionPath(bothId), "utf8")).serversOff, true);
+    got = await run("codex-reply", { threadId: bothId, prompt: "again" });
+    assert.deepEqual(got.requests["thread/resume"][0].config, { ...config(), mcp_servers });
+
+    // A thread that allows subagents stays loaded with the decisions of its start.
+    declare([hook()]);
+    const stays = (await codex({ ...on, allow_subagents: true })).data.threadId;
+    assert.equal((await run("codex-reply", { threadId: stays, prompt: "again" })).isError, false);
+    for (const changed of [{ [bash]: { trusted_hash: "sha256:one", enabled: false } }, { [bash]: { trusted_hash: "sha256:other" } }, {}]) {
+      decide(changed);
+      got = await run("codex-reply", { threadId: stays, prompt: "again" });
+      assert.equal(got.data.code, code);
+      assert.match(got.data.message, /still loaded.*preToolUse \(matcher "Bash", trusted\).*\/hooks in Codex/u);
+      assert.equal(got.requests["turn/start"].length, 0);
+    }
+
+    // Its reviews and subagents read the hook files again, so changed files count too.
+    const folder = `${stubDir}/declaring/.codex`;
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(`${folder}/hooks.json`, "one");
+    const declared = [
+      hook({ key: `${folder}/hooks.json:stop:0:0`, sourcePath: `${folder}/hooks.json` }),
+      hook({ key: `${folder}/hooks.json:stop:1:0`, sourcePath: `${folder}/hooks.json` }),
+    ];
+    const turnedOff = { trusted_hash: "sha256:one", enabled: false };
+    decide({ [declared[0].key]: { trusted_hash: "sha256:one" }, [declared[1].key]: turnedOff });
+    declare(declared);
+    const reads = (await codex({ ...on, allow_subagents: true })).data.threadId;
+    // Withdrawing the approval of a hook that is off changes nothing.
+    decide({ [declared[0].key]: { trusted_hash: "sha256:one" }, [declared[1].key]: { enabled: false } });
+    const calls = [["codex-reply", { prompt: "again" }], ["codex-review", { target }]];
+    for (const [name, content] of [["hooks.json", "two"], ["config.toml", "new"]]) {
+      const before = fs.existsSync(`${folder}/${name}`) ? fs.readFileSync(`${folder}/${name}`) : undefined;
+      fs.writeFileSync(`${folder}/${name}`, content);
+      for (const [tool, args] of calls) {
+        got = await run(tool, { threadId: reads, ...args });
+        assert.equal(got.data.code, code);
+        assert.match(got.data.message, /still loaded.*hook files, with preToolUse \(matcher "Bash", trusted\).*\/hooks in Codex/u);
+        assert.deepEqual(steps(got), ["thread/resume", "hooks/list"]);
+      }
+      if (before) fs.writeFileSync(`${folder}/${name}`, before); else fs.rmSync(`${folder}/${name}`);
+      for (const [tool, args] of calls) {
+        got = await run(tool, { threadId: reads, ...args });
+        assert.equal(got.isError, false, JSON.stringify(got.data));
+      }
+    }
+    // Codex takes every spelling of a thread's UUID, and they all mean one thread.
+    const uuid = "01a2beb3-3c17-7bb3-bb04-2240b7c76d4f";
+    override({ hooks: { list: declared }, threadId: uuid });
+    assert.equal((await codex({ ...on, allow_subagents: true })).data.threadId, uuid);
+    const spellings = [uuid.toUpperCase(), uuid, `urn:uuid:${uuid}`, `{${uuid}}`, uuid.replaceAll("-", "")];
+    for (const content of ["one", "two"]) {
+      fs.writeFileSync(`${folder}/hooks.json`, content);
+      for (const threadId of spellings) {
+        got = await run("codex-reply", { threadId, prompt: "again" });
+        assert.equal(got.requests["thread/resume"][0].threadId, uuid);
+        if (content === "one") assert.equal(got.data.threadId, uuid, JSON.stringify(got.data));
+        else assert.match(got.data.message, /still loaded.*hook files/u);
+      }
+    }
+    assert.equal(unsubscribesNow(uuid), 0);
+    declare(declared);
+    // A thread that is loaded again reads the files itself. After a failed turn Codex
+    // does not load it again.
+    const reloads = (await codex(on)).data.threadId;
+    assert.ok(await waitFor(() => unsubscribesNow(reloads) === 1));
+    fs.writeFileSync(`${folder}/hooks.json`, "three");
+    override({ hooks: { list: declared }, resumed: { status: { type: "systemError" } } });
+    got = await run("codex-review", { threadId: reloads, target });
+    assert.match(got.data.message, /still loaded.*hook files/u);
+    declare(declared);
+    assert.equal((await run("codex-review", { threadId: reloads, target })).isError, false);
+    decide(decisions);
+    declare([hook()]);
+
+    // An active goal would continue as soon as the thread is loaded, so it waits
+    // until the call is accepted.
+    const goal = (args) => run("codex-goal-set", { threadId, ...args });
+    const goalStatus = async () => (await run("codex-goal-get", { threadId })).data.goal?.status;
+    const settled = async (status) => {
+      for (let attempt = 0; attempt < 50 && await goalStatus() !== status; attempt += 1) await sleep(10);
+      assert.equal(await goalStatus(), status);
+    };
+    const waits = ["thread/goal/set paused", "thread/resume", "hooks/list"];
+    got = await goal({ objective: "ship", status: "active" });
+    assert.equal(got.data.goal?.status, "active", JSON.stringify(got.data));
+    for (const [name, args, last] of [
+      ["codex-reply", { prompt: "again" }, ["turn/start"]],
+      ["codex-reply", { prompt: "again", goal: "sail" }, ["thread/goal/set", "turn/start"]],
+      ["codex-review", { target }, ["review/start"]],
+    ]) {
+      got = await run(name, { threadId, ...args });
+      assert.equal(got.isError, false, JSON.stringify(got.data));
+      assert.deepEqual(steps(got).slice(0, 3 + last.length), [...waits, ...last]);
+      await settled("active");
+    }
+    got = await goal({ objective: "sail on" });
+    assert.deepEqual(steps(got), [...waits, "thread/goal/set active"]);
+    got = await run("codex-thread-read", { threadId, includeTurns: true });
+    assert.equal(got.isError, false, JSON.stringify(got.data));
+    await settled("active");
+    // After a refusal the user's next decision counts at once.
+    declare([hook({ currentHash: "sha256:new" })]);
+    got = await goal({ objective: "sail" });
+    assert.equal(got.data.code, code);
+    assert.match(got.data.message, /goal was paused/u);
+    assert.deepEqual(steps(got), waits);
+    decide(later);
+    assert.equal((await goal({ status: "active" })).data.goal?.status, "active");
+    for (const [name, args] of [["codex-review", { target }], ["codex-thread-read", { includeTurns: true }]]) {
+      declare([hook({ currentHash: "sha256:newer" })]);
+      got = await run(name, { threadId, ...args });
+      assert.equal(got.data.code, code, name);
+      assert.match(got.data.message, /goal was paused/u);
+      assert.deepEqual(steps(got), waits);
+      declare([hook({ currentHash: "sha256:new" })]);
+      assert.equal((await goal({ status: "active" })).data.goal?.status, "active");
+    }
+    // An active goal keeps the thread loaded, so the call after a new decision is
+    // refused, and the one after that loads the thread with it.
+    decide(decisions);
+    declare([hook()]);
+    got = await run("codex-reply", { threadId, prompt: "again" });
+    assert.match(got.data.message, /still loaded.*try again/u);
+    assert.equal((await goal({ status: "active" })).data.goal?.status, "active");
+    override({ hooks: { list: [hook()] }, turnError: true });
+    got = await run("codex-reply", { threadId, prompt: "again" });
+    assert.match(got.data.message, /turn refused.*goal was paused/u);
+    await settled("paused");
+    // Codex can report an error after it has loaded the thread.
+    for (const [name, args] of [["codex-reply", { prompt: "again" }], ["codex-thread-read", { includeTurns: true }]]) {
+      declare([hook()]);
+      await goal({ status: "active" });
+      override({ hooks: { list: [hook()] }, threadError: "the thread is archived" });
+      got = await run(name, { threadId, ...args });
+      assert.match(got.data.message, /is archived.*goal was paused/u);
+      declare([hook()]);
+      await settled("paused");
+    }
+    // A goal that cannot be read must not continue in the thread either.
+    override({ hooks: { list: [hook()] }, goalsDisabled: true });
+    got = await run("codex-reply", { threadId, prompt: "again" });
+    assert.equal(got.isError, false, JSON.stringify(got.data));
+    assert.deepEqual(got.requests["thread/resume"][0].config, { ...config(), features: { hooks: true, goals: false } });
+    declare([hook()]);
+    await goal({ status: "active" });
+    got = await run("codex-reply", { threadId, prompt: "again", goal: "" });
+    assert.deepEqual(steps(got), [...waits, "thread/goal/clear", "turn/start"]);
+    assert.equal(await goalStatus(), undefined);
+
+    // A hook that does not run as approved starts no turn, and neither does silence.
+    const dropped = (text) => ({ list: [hook()], warnings: [text] });
+    const untrusted = hook({ key: `${file}:pre_tool_use:7:0`, matcher: "Edit|Write" });
+    const refusals = [
+      [{ list: [hook(), untrusted] },
+        [active, { event: "preToolUse", matcher: "Edit|Write", active: false }], /preToolUse \(matcher "Edit\|Write", untrusted\)/u],
+      [{ list: [hook({ currentHash: "sha256:changed" })] }, [{ ...active, active: false }], /preToolUse \(matcher "Bash", modified\)/u],
+      [{ list: [{ ...untrusted, matcher: null, eventName: "stop", trustStatus: "newStatus" }] },
+        [{ event: "stop", matcher: null, active: false }], /stop \(no matcher, newStatus\)/u],
+      [{ list: [] }, [], /found none/u],
+      [{ list: [hook({ source: "user" })] }, [], /found none/u],
+      [dropped(`invalid matcher "(" in ${file}: PRIVATE-WORDS`), [active], /could not load every hook/u],
+      [dropped(`failed to parse hooks config ${file}: PRIVATE-WORDS`), [active], /could not load every hook/u],
+      [dropped(`skipping prompt hook in ${file}: prompt hooks are not supported yet`), [active], /could not load every hook/u],
+      [undefined, null, /did not report them/u],
+      [{ oversized: true }, null, /did not report them/u],
+      ...[{}, { data: [] }, { data: [{ hooks: null }] }, ...[{ enabled: 1 }, { trustStatus: null }, { eventName: 1 }, { key: null }, { currentHash: null }]
+        .map((broken) => ({ data: [{ hooks: [hook({ enabled: true, trustStatus: "trusted", ...broken })] }] }))]
+        .map((answer) => [{ answer }, null, /did not report them/u]),
+    ];
+    await goal({ objective: "ship", status: "active" });
+    for (const [hooks, projectHooks, message] of refusals) {
+      override(hooks ? { hooks } : { hooksError: true });
+      for (const args of [on, { ...on, ephemeral: true, allow_subagents: true }]) {
+        got = await codex(args);
+        assert.equal(got.data?.code, code, JSON.stringify([hooks, got.data]));
+        assert.match(got.data.message, message);
+        assert.match(got.data.message, /\/hooks in Codex/u);
+        assert.doesNotMatch(got.data.message, /PRIVATE-WORDS/u);
+        assert.deepEqual(got.data.session.projectHooks, projectHooks);
+        assert.equal(got.data.modelSettings.reportedBy, "thread_start");
+        assert.equal(got.requests["turn/start"].length, 0);
+        assert.ok(await waitFor(() => unsubscribesNow(got.data.session.id) === 1), "thread stays subscribed");
+      }
+      got = await run("codex-reply", { threadId, prompt: "again" });
+      assert.equal(got.data.code, code);
+      assert.match(got.data.message, message);
+      assert.match(got.data.message, /goal was paused/u);
+      assert.deepEqual(steps(got), waits);
+      // Making the goal active would start work too, at the first try and at the next.
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        got = await goal({ status: "active" });
+        assert.equal(got.data.code, code);
+        assert.deepEqual(steps(got), ["thread/resume", "hooks/list"]);
+      }
+      declare([hook()]);
+      got = await goal({ status: "active" });
+      assert.equal(got.data.goal?.status, "active", JSON.stringify([hooks, got.data]));
+    }
+    declare(Array.from({ length: 7 }, () => untrusted));
+    got = await codex(on);
+    assert.match(got.data.message, /, 2 more in the current form/u);
+    assert.equal(got.data.session.projectHooks.length, 7);
+
+    // Decisions that cannot be read are no approval, and are never quoted.
+    declare([hook()]);
+    fs.writeFileSync(`${sourceHome}/config.toml`, 'unrelated = "PRIVATE-WORDS');
+    for (const [name, args] of [["codex", { ...initialArgs(), ...on }], ["codex-reply", { threadId, prompt: "again" }]]) {
+      got = await run(name, args);
+      assert.equal(got.data.code, code, name);
+      assert.doesNotMatch(got.data.message, /PRIVATE-WORDS|goal was paused/u);
+      for (const method of ["thread/start", "thread/resume"]) assert.equal(got.requests[method].length, 0);
+    }
+    for (const state of ["", "hooks = 1", "[hooks]\nstate = 1"]) {
+      fs.writeFileSync(`${sourceHome}/config.toml`, state);
+      got = await codex(on);
+      assert.equal(got.data.code, code);
+      assert.deepEqual(got.requests["thread/start"][0].config.hooks, { state: {} });
+    }
+    decide(decisions);
+
+    // An unreadable record never means "no setting".
+    const record = { version: 2, threadId: "thread-elsewhere", cwd, serversOff: false, hooks: true };
+    const store = (value) => fs.writeFileSync(restrictionPath(record.threadId), JSON.stringify({ ...record, ...value }));
+    store({});
+    got = await run("codex-reply", { threadId: record.threadId, prompt: "again" });
+    assert.deepEqual(got.requests["thread/resume"][0].config, config());
+    for (const broken of [{ version: 1 }, { version: 3 }, { hooks: false }, { hooks: "x" }, { serversOff: 1 }]) {
+      store(broken);
+      for (const [name, args] of [["codex-reply", { prompt: "again" }], ["codex-goal-set", { status: "active" }]]) {
+        got = await run(name, { threadId: record.threadId, ...args });
+        assert.equal(got.isError, true, JSON.stringify([name, broken]));
+        assert.deepEqual(steps(got), []);
+      }
+    }
+    // The older record always means the project's servers.
+    override(both);
+    store({ version: 1, hooks: undefined });
+    got = await run("codex-reply", { threadId: record.threadId, prompt: "again" });
+    assert.deepEqual(got.requests["thread/resume"][0].config, { mcp_servers });
+    declare([hook()]);
+    fs.chmodSync(`${durableRoot}/thread-restrictions`, 0o500);
+    got = await codex(on);
+    fs.chmodSync(`${durableRoot}/thread-restrictions`, 0o700);
+    assert.equal(got.data.code, code);
+    assert.equal(got.requests["turn/start"].length, 0);
+
+    // Jobs report the hooks from their start answer to their result.
+    const started = await run("codex-start", { ...initialArgs(), ...on });
+    const { jobId } = started.data;
+    assert.deepEqual(started.data.session.projectHooks, [active]);
+    let status = (await run("codex-status", { jobId, cursor: 0, wait_ms: 0 })).data;
+    while (status.state === "running") {
+      status = (await run("codex-status", { jobId, cursor: status.cursor, wait_ms: 500 })).data;
+    }
+    assert.equal(status.state, "completed");
+    assert.deepEqual(status.session.projectHooks, [active]);
+    for (const name of ["codex-result", "codex-commentary"]) {
+      assert.deepEqual((await run(name, { jobId })).data.session.projectHooks, [active]);
+    }
+    declare([hook({ currentHash: "sha256:changed" })]);
+    const refused = await run("codex-start", { ...initialArgs(), ...on });
+    assert.equal(refused.data.code, code);
+    for (const [name, args] of [["codex-status", { cursor: 0 }], ["codex-result", {}]]) {
+      got = await run(name, { jobId: refused.data.jobId, ...args });
+      assert.equal(got.data.code, code);
+      assert.deepEqual(got.data.session.projectHooks, [{ ...active, active: false }]);
+    }
+
+    // A goal change without an answer keeps the thread's row and lease.
+    declare([hook()]);
+    const lost = (await codex(on)).data.threadId;
+    await run("codex-goal-set", { threadId: lost, objective: "ship", status: "active" });
+    override({ hooks: { list: [hook()] }, goalExit: "active" });
+    got = await run("codex-thread-read", { threadId: lost, includeTurns: true });
+    assert.equal(got.data.code, "codex_outcome_unknown", JSON.stringify(got.data));
+    const rows = (await run("codex-peek", {})).data.turns.filter((row) => row.threadId === lost);
+    assert.deepEqual(rows.map((row) => row.state), ["outcome_unknown"]);
     data.done = true;
   } else if (scenario === "restricted-start") {
     await mcpInitialize();
@@ -6808,8 +7270,9 @@ test_codex_http_case() {
     "$TIMEOUT_CMD" 20 node --input-type=module - \
       "$scenario" "$(pwd)" >"$output_file" 2>&1 <<'EOF'
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import {
-  appendFileSync, copyFileSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync,
+  appendFileSync, copyFileSync, mkdirSync, readFileSync, readdirSync, realpathSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 import { spawn, spawnSync } from "node:child_process";
@@ -7343,6 +7806,22 @@ try {
       if (afterGoal.filter((message) => message.method === "thread/read").length !==
           readsBeforeGoal + 1) {
         throw new Error("goal-set did not check the thread workspace with thread/read first");
+      }
+      // A thread with stored settings names its workspace, so nothing touches it.
+      const hash = (value) => createHash("sha256").update(value).digest("hex");
+      const records = `${testDir}/state/mcp-agents/codex/projects/` +
+        `${hash(realpathSync(`${testDir}/project-b`))}/v1/thread-restrictions`;
+      writeFileSync(`${records}/${hash("thread9")}.json`, JSON.stringify({
+        version: 2, threadId: "thread-9", cwd: `${testDir}/project-a`, serversOff: false, hooks: true,
+      }));
+      const stored = await routedB.callTool({
+        name: "codex-reply",
+        arguments: { threadId: "thread-9", prompt: "reply elsewhere" },
+      });
+      if (stored.structuredContent?.code !== "codex_workspace_outside_project" ||
+          readJsonl(`${testDir}/app-stdin.jsonl`).some((message) => message.params?.threadId === "thread-9" &&
+            message.method !== "thread/goal/get" && message.method !== "thread/unsubscribe")) {
+        throw new Error(`a stored workspace outside the root was loaded: ${JSON.stringify(stored)}`);
       }
     } finally {
       await routedB.close();
@@ -9984,7 +10463,7 @@ test_codex_app_case "Codex tools expose closed curated App Server contracts" \
     ($t["codex-thread-list"].description |
       contains("private state database"))) and
    (($t.codex.inputSchema.properties | keys | sort) ==
-      ["allow_subagents","cwd","ephemeral","goal","model","model_reasoning_effort","project_mcp_servers","prompt","sandbox"]) and
+      ["allow_subagents","cwd","ephemeral","goal","model","model_reasoning_effort","project_hooks","project_mcp_servers","prompt","sandbox"]) and
    ($t["codex-start"].inputSchema == $t.codex.inputSchema) and
    ($t.codex.inputSchema.properties.model.enum == ["gpt-6.3-astra","gpt-5.6-terra"]) and
    ($t["codex-start"].inputSchema.properties.model == $t.codex.inputSchema.properties.model) and
@@ -10003,7 +10482,7 @@ test_codex_app_case "Codex initial calls map to thread/start and turn/start" \
    (.data.call.result.content[0].text == "APP_SERVER_OK") and
    (.data.call.result.structuredContent == {threadId:"thread-1",content:"APP_SERVER_OK",
       session:{provider:"codex",id:"thread-1",cwd:.appRequests[2].params.cwd,sandbox:"read-only",
-        approvalPolicy:"never",ephemeral:false},
+        approvalPolicy:"never",ephemeral:false,projectHooks:null},
       modelSettings:{reportedBy:"thread_start",
         model:{requested:"gpt-6.3-astra",reported:"gpt-6.3-astra",status:"confirmed"},
         reasoningEffort:{requested:"high",reported:"high",status:"confirmed"}}}) and
@@ -10031,6 +10510,8 @@ test_codex_app_case "Codex initial calls map to thread/start and turn/start" \
 
 test_codex_app_case "Codex calls report their session and refuse settings Codex did not confirm" \
   "session-settings" '.data.done == true' "" "40"
+test_codex_app_case "Project hooks run only as the user approved them, checked before every turn" \
+  "project-hooks" '.data.done == true' "" "40"
 
 test_codex_app_case "Daybreak exposes only fresh calls and their lifecycle controls" \
   "daybreak-contract" \

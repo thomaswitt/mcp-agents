@@ -33,7 +33,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
@@ -263,6 +263,8 @@ const CODEX_SANDBOX_SET = new Set(CODEX_SANDBOXES);
 const CODEX_ALLOW_SUBAGENTS_ARG = "allow_subagents";
 const CODEX_EPHEMERAL_ARG = "ephemeral";
 const CODEX_PROJECT_MCP_SERVERS_ARG = "project_mcp_servers";
+const CODEX_PROJECT_HOOKS_ARG = "project_hooks";
+const CODEX_HOOKS_ADVICE = "the user reviews and approves hooks with /hooks in Codex";
 // App Server answers with its own spelling of the sandbox.
 const CODEX_REPORTED_SANDBOXES = {
   readOnly: "read-only",
@@ -280,6 +282,7 @@ const CODEX_TOOL_CONTRACTS = {
       CODEX_ALLOW_SUBAGENTS_ARG,
       CODEX_EPHEMERAL_ARG,
       CODEX_PROJECT_MCP_SERVERS_ARG,
+      CODEX_PROJECT_HOOKS_ARG,
       "goal",
     ],
     required: ["prompt", "cwd", "sandbox"],
@@ -3911,7 +3914,7 @@ function createIsolatedWorkdir(provider) {
  * @returns {string}
  */
 function resolveCodexHome() {
-  return process.env.CODEX_HOME || join(process.env.HOME || tmpdir(), ".codex");
+  return resolve(process.env.CODEX_HOME || join(process.env.HOME || tmpdir(), ".codex"));
 }
 
 /**
@@ -4119,6 +4122,27 @@ function readCodexProjectTrust(config) {
     entries.push([path, { trust_level: project.trust_level }]);
   }
   return Object.fromEntries(entries);
+}
+
+/**
+ * The user's decisions about project hooks: every `[hooks.state]` entry whose key
+ * names a project's own hook file, unchanged. Codex applies an entry only to the
+ * hook with the same file, event and position, and in a linked worktree that file
+ * belongs to the main checkout, so it does the matching. Entries for the user's
+ * own hooks and for plugins are left out.
+ * @param {Record<string, any>} config Parsed source Codex config.
+ * @param {string} sourceCodexHome
+ * @returns {Record<string, Record<string, unknown>>}
+ */
+function readCodexHookApprovals(config, sourceCodexHome) {
+  const state = isTomlTable(config.hooks) ? config.hooks.state : undefined;
+  return Object.fromEntries(Object.entries(isTomlTable(state) ? state : {}).filter(([key]) => {
+    // Codex trims the keys as well.
+    const file = /^(.+):\w+:\d+:\d+$/su.exec(key.trim())?.[1];
+    return file !== undefined && isAbsolute(file) &&
+      ["hooks.json", "config.toml"].includes(basename(file)) &&
+      basename(dirname(file)) === ".codex" && !sameDirectory(dirname(file), sourceCodexHome);
+  }));
 }
 
 /**
@@ -4955,8 +4979,13 @@ const CODEX_EPHEMERAL_PROPERTY_DESCRIPTION =
   "Codex reports are checked before the turn starts.";
 const CODEX_PROJECT_MCP_SERVERS_PROPERTY_DESCRIPTION =
   "Optional: false disables every MCP server from the project's .codex/config.toml " +
-  "for this session (default true). The project's instructions, rules and hooks " +
-  "still load. No turn starts if the servers cannot be disabled.";
+  "for this session (default true). The project's instructions and rules still " +
+  "load. No turn starts if the servers cannot be disabled.";
+const CODEX_PROJECT_HOOKS_PROPERTY_DESCRIPTION =
+  "Optional: true runs the project's Codex hooks that the user has approved with " +
+  "/hooks in Codex (default false: approvals are not passed on). No turn starts while " +
+  "a project hook is new or changed, or if Codex reports no project hooks. A hook " +
+  "the user turned off stays off. The result lists the hooks in session.projectHooks.";
 const CODEX_GOAL_STATUSES = [
   "active",
   "paused",
@@ -5070,6 +5099,10 @@ function codexToolPresentation(toolName) {
           [CODEX_PROJECT_MCP_SERVERS_ARG]: {
             type: "boolean",
             description: CODEX_PROJECT_MCP_SERVERS_PROPERTY_DESCRIPTION,
+          },
+          [CODEX_PROJECT_HOOKS_ARG]: {
+            type: "boolean",
+            description: CODEX_PROJECT_HOOKS_PROPERTY_DESCRIPTION,
           },
           goal: {
             type: "string",
@@ -5507,6 +5540,7 @@ function validateCodexToolCallMessage(msg) {
     CODEX_ALLOW_SUBAGENTS_ARG,
     CODEX_EPHEMERAL_ARG,
     CODEX_PROJECT_MCP_SERVERS_ARG,
+    CODEX_PROJECT_HOOKS_ARG,
   ]) {
     if (Object.hasOwn(args, argument) && typeof args[argument] !== "boolean") {
       issues.push({ argument, problem: "must be a boolean" });
@@ -9492,7 +9526,9 @@ async function createCodexRuntime({
       { threadId },
       CODEX_THREAD_RELEASE_TIMEOUT_MS,
     ).then((answer) => {
-      if (answer?.status === "notLoaded") generationState.releasedThreads.delete(threadId);
+      if (answer?.status !== "notLoaded") return;
+      generationState.releasedThreads.delete(threadId);
+      generationState.hookFiles.delete(threadId);
     }, (err) => {
       const retry = failures + 1 < CODEX_THREAD_UNSUBSCRIBE_ATTEMPTS && live() &&
         !generationState.heldThreads.has(threadId);
@@ -9521,11 +9557,19 @@ async function createCodexRuntime({
     }
   };
   // Codex does not store a thread's config overrides, so loading a thread that
-  // was started without the project's MCP servers has to repeat them. One record
-  // per such thread keeps the workspace whose servers to leave out. It outlives
-  // the bridge like the thread itself; without it a reply would load them again.
-  // Codex accepts every spelling of a UUID, so all of them must find the record.
+  // was started without the project's MCP servers or with its hooks has to repeat
+  // them. One record per such thread keeps the workspace and the settings. It
+  // outlives the bridge like the thread itself; without it a reply would load the
+  // servers again and skip the hooks. Version 1 is the older record that knows
+  // only the servers. The spelling of the thread's UUID does not matter.
   const plainThreadId = (threadId) => threadId.toLowerCase().replace(/^urn:uuid:|[{}-]/gu, "");
+  // Codex accepts every spelling of a UUID and answers with this one. The bridge
+  // compares IDs to track a thread, so a call is changed to it on arrival.
+  const canonicalThreadId = (threadId) => {
+    const parts = /^([\da-f]{8})([\da-f]{4})([\da-f]{4})([\da-f]{4})([\da-f]{12})$/u
+      .exec(plainThreadId(threadId));
+    return parts ? parts.slice(1).join("-") : threadId;
+  };
   const threadRestrictionPath = (threadId) => join(
     durableRestrictions,
     `${createHash("sha256").update(plainThreadId(threadId)).digest("hex")}.json`,
@@ -9534,37 +9578,50 @@ async function createCodexRuntime({
     "codex_project_mcp_servers_not_disabled",
     `The project's MCP servers could not be disabled: ${why}. No turn was started.`,
   );
+  const projectHooksError = (why) => appError(
+    "codex_project_hooks_not_active",
+    `The project's hooks are not active: ${why}. No turn was started.`,
+  );
   // Codex quotes the faulty line of a config file, which can hold a secret.
   const hideConfigText = (err, reading = false) => (
     err?.appServerCode !== undefined && (reading || /config/iu.test(err.message))
       ? projectServersError("Codex could not load its configuration") : err
   );
-  const restrictThread = (threadId, cwd) => {
+  const restrictThread = (threadId, cwd, { serversOff, hooks }) => {
     try {
-      atomicPrivateJson(threadRestrictionPath(threadId), { version: 1, threadId, cwd });
+      atomicPrivateJson(threadRestrictionPath(threadId), hooks
+        ? { version: 2, threadId, cwd, serversOff, hooks }
+        : { version: 1, threadId, cwd });
     } catch {
-      throw projectServersError("the setting could not be stored with the thread");
+      throw (hooks ? projectHooksError : projectServersError)(
+        "the setting could not be stored with the thread",
+      );
     }
   };
-  const restrictedWorkspace = (threadId) => {
+  const threadRestrictions = (threadId) => {
     const record = readBoundedJson(threadRestrictionPath(threadId));
     if (record.absent) return undefined;
-    const { version, threadId: owner, cwd } = record.value ?? {};
-    if (version !== 1 || typeof owner !== "string" || plainThreadId(owner) !== plainThreadId(threadId) ||
-        typeof cwd !== "string" || !isAbsolute(cwd)) {
+    const { version, threadId: owner, cwd, serversOff = true, hooks = false } = record.value ?? {};
+    if (![1, 2].includes(version) || typeof owner !== "string" ||
+        plainThreadId(owner) !== plainThreadId(threadId) || typeof cwd !== "string" ||
+        !isAbsolute(cwd) || typeof serversOff !== "boolean" || hooks !== (version === 2)) {
       throw projectServersError("the setting stored with the thread is unreadable");
     }
-    return cwd;
+    return { cwd, serversOff: version === 1 || serversOff, hooks };
   };
   // Codex stores a copy of a thread before the bridge can record the setting for
-  // it. A failure in between would leave a copy that loads the servers again.
+  // it. A failure in between would leave a copy that has lost it.
   const refuseRestrictedCopy = (threadId) => {
-    if (restrictedWorkspace(threadId) !== undefined) {
-      throw projectServersError("a copy of this thread would not keep the setting");
+    const restricted = threadRestrictions(threadId);
+    if (restricted) {
+      throw (restricted.hooks ? projectHooksError : projectServersError)(
+        "a copy of this thread would not keep the setting",
+      );
     }
   };
   const forgetThreadState = (generationState, threadId) => {
     if (!generationState || typeof threadId !== "string") return;
+    generationState.hookFiles.delete(threadId);
     generationState.heldThreads.delete(threadId);
     generationState.nativeActive.delete(threadId);
     generationState.releasedThreads.delete(threadId);
@@ -10503,6 +10560,8 @@ async function createCodexRuntime({
       // released, with when each last went idle; and threads Codex is
       // currently running a turn on.
       heldThreads: new Map(),
+      // Digest of the project's hook files as each loaded thread read them.
+      hookFiles: new Map(),
       nativeActive: new Set(),
       // Threads this connection unsubscribed that Codex may still have loaded,
       // until a confirmed resume, a notLoaded unsubscribe answer or
@@ -10738,25 +10797,99 @@ async function createCodexRuntime({
       );
     }
   };
+  const setGoalStatus = (generationState, threadId, status, callContext) => requestApp(
+    generationState,
+    "thread/goal/set",
+    { threadId, status },
+    appMutationTimeoutMs,
+    mutationOptions(callContext.provisional, callContext),
+  );
+  // Codex continues an active goal as soon as it has loaded the thread, before the
+  // bridge can check the project's hooks. So the goal waits until the call that
+  // loads the thread has been accepted, unless Codex is already working on it.
+  // Returns false when the bridge cannot see the thread's goal.
+  const pauseGoal = async (generationState, threadId, callContext) => {
+    if (generationState.nativeActive.has(threadId)) return true;
+    let goal;
+    try {
+      ({ goal } = await requestApp(
+        generationState,
+        "thread/goal/get",
+        { threadId },
+        30_000,
+        callContext,
+      ) ?? {});
+    } catch (err) {
+      if (!noGoalError(err)) throw err;
+      return false;
+    }
+    if (goal?.status === "active") {
+      await setGoalStatus(generationState, threadId, "paused", callContext);
+      callContext.provisional.goalPaused = true;
+    }
+    return true;
+  };
+  const reactivateGoal = async (generationState, threadId, callContext) => {
+    if (!callContext.provisional.goalPaused) return;
+    await setGoalStatus(generationState, threadId, "active", callContext);
+    callContext.provisional.goalPaused = false;
+  };
+  // The accepted turn runs whatever becomes of the goal.
+  const reactivateGoalLater = (generationState, threadId, callContext) => {
+    void reactivateGoal(generationState, threadId, callContext).catch((err) => {
+      logErr(`[mcp-agents] the goal of Codex thread ${threadId} stays paused: ` +
+        `${err instanceof Error ? err.message : String(err)}`);
+    });
+  };
+  const notePausedGoal = (err, provisional) => {
+    if (provisional?.goalPaused && err instanceof Error) {
+      err.message += " The thread's goal was paused; codex-goal-set can make it active again.";
+    }
+    return err;
+  };
+  // Every caller passes its provisional record, which remembers a paused goal.
+  const resumeThread = async (generationState, threadId, callContext) => {
+    const { signal, deadlineAt, forwarded } = callContext;
+    const restricted = threadRestrictions(threadId);
+    if (restricted) {
+      assertWorkspaceOutsideState(restricted.cwd);
+      assertWorkspaceInsideProject(restricted.cwd, { required: true });
+    }
+    const config = {
+      ...forwardedConfig(generationState, forwarded),
+      ...(restricted?.serversOff
+        ? await projectServersOff(generationState, restricted.cwd, { signal, deadlineAt })
+        : {}),
+      ...(restricted?.hooks ? projectHooksConfig() : {}),
+    };
+    if (restricted?.hooks && !await pauseGoal(generationState, threadId, callContext)) {
+      // The thread's own project may allow goals that the bridge cannot pause.
+      config.features.goals = false;
+    }
+    const released = generationState.releasedThreads.has(threadId);
+    let resumed;
+    try {
+      resumed = await loadThread(generationState, threadId, config, { signal, deadlineAt });
+    } catch (err) {
+      throw restricted?.serversOff ? hideConfigText(err) : err;
+    }
+    if (restricted?.hooks) {
+      // Codex loads a released thread again, except after a failed turn (systemError).
+      if (released && resumed?.thread?.status?.type === "idle") {
+        generationState.hookFiles.delete(threadId);
+      }
+      await requireProjectHooks(generationState, threadId, config.hooks.state, callContext);
+    }
+    return resumed;
+  };
   // A released thread that Codex is still unloading rejects thread/resume with
   // "is closing; retry …" until its shutdown finishes; retry that one refusal
   // with a bounded backoff, then the resume loads it fresh.
-  const resumeThread = async (
-    generationState,
-    threadId,
-    { signal, deadlineAt, forwarded },
-  ) => {
+  const loadThread = async (generationState, threadId, config, { signal, deadlineAt }) => {
     const retryUntil = Math.min(
       deadlineAt ?? Infinity,
       Date.now() + CODEX_RESUME_CLOSING_RETRY_MS,
     );
-    const restricted = restrictedWorkspace(threadId);
-    const config = {
-      ...forwardedConfig(generationState, forwarded),
-      ...(restricted
-        ? await projectServersOff(generationState, restricted, { signal, deadlineAt })
-        : {}),
-    };
     let delayMs = 50;
     for (;;) {
       // Belt and braces: every outcome below re-holds the thread (success, the
@@ -10795,7 +10928,7 @@ async function createCodexRuntime({
         holdThread(generationState, threadId);
         const closing = err?.appServerCode === -32600 &&
           /\bis closing; retry\b/iu.test(err?.message ?? "");
-        if (!closing || Date.now() + delayMs >= retryUntil) throw restricted ? hideConfigText(err) : err;
+        if (!closing || Date.now() + delayMs >= retryUntil) throw err;
         if (signal?.aborted) {
           throw appError(
             "codex_turn_interrupted",
@@ -10874,13 +11007,122 @@ async function createCodexRuntime({
     }
     return servers.size ? { mcp_servers: Object.fromEntries(servers) } : {};
   };
+  // Config overrides that let Codex run the project hooks the user approved. Read
+  // for every thread that is loaded, so a decision made with /hooks counts at once.
+  const projectHooksConfig = () => {
+    let state;
+    try {
+      state = readCodexHookApprovals(readCodexSourceConfig(sourceCodexHome), sourceCodexHome);
+    } catch (err) {
+      throw projectHooksError(err.message);
+    }
+    return { features: { hooks: true }, hooks: { state } };
+  };
+  // The content of both files that can declare hooks, in every folder that does.
+  const hookFilesDigest = (hooks) => {
+    const digest = createHash("sha256");
+    for (const folder of [...new Set(hooks.map((hook) => dirname(String(hook.sourcePath))))].sort()) {
+      for (const name of ["hooks.json", "config.toml"]) {
+        let content = "absent";
+        try {
+          content = createHash("sha256").update(readFileSync(join(folder, name))).digest("hex");
+        } catch {}
+        digest.update(JSON.stringify([folder, name, content]));
+      }
+    }
+    return digest.digest("hex");
+  };
+  // Codex lists the hooks the loaded thread itself runs with. It skips a hook the
+  // user has not approved in its current form without an error, so ask before the
+  // turn. `state` holds the user's current decisions. `session` receives the list
+  // on success and on failure.
+  const requireProjectHooks = async (generationState, threadId, state, callContext, session) => {
+    let report;
+    try {
+      report = (await requestApp(
+        generationState,
+        "hooks/list",
+        { threadId },
+        30_000,
+        callContext,
+      ))?.data?.[0];
+    } catch (err) {
+      if (callContext.signal?.aborted) throw err;
+    }
+    const hooks = Array.isArray(report?.hooks)
+      // A home directory can itself be the project; the user's own hooks stay off.
+      ? report.hooks.filter((hook) => hook?.source === "project" &&
+        !(typeof hook.sourcePath === "string" &&
+          sameDirectory(dirname(hook.sourcePath), sourceCodexHome)))
+      : undefined;
+    if (!hooks?.every((hook) => typeof hook.enabled === "boolean" &&
+      [hook.eventName, hook.trustStatus, hook.key, hook.currentHash]
+        .every((value) => typeof value === "string"))) {
+      throw projectHooksError(`Codex did not report them; ${CODEX_HOOKS_ADVICE}`);
+    }
+    if (session) {
+      session.projectHooks = hooks.map((hook) => ({
+        event: hook.eventName,
+        matcher: hook.matcher ?? null,
+        active: hook.enabled && hook.trustStatus === "trusted",
+      }));
+    }
+    const named = (list) => list.slice(0, 5).map((hook) => `${boundedText(hook.eventName, 64)} (` +
+      `${hook.matcher ? `matcher ${JSON.stringify(boundedText(hook.matcher, 200))}` : "no matcher"}, ` +
+      `${boundedText(hook.trustStatus, 64)})`)
+      .concat(list.length > 5 ? `${list.length - 5} more` : []).join(", ");
+    const stillLoaded = (what) => projectHooksError(
+      `the thread is still loaded with the earlier state of ${what}; try again, or start a new ` +
+        `thread if this one allows subagents; ${CODEX_HOOKS_ADVICE}`,
+    );
+    const files = hookFilesDigest(hooks);
+    const loadedFiles = generationState.hookFiles.get(threadId) ?? files;
+    generationState.hookFiles.set(threadId, loadedFiles);
+    // Codex merges entries whose keys differ only in surrounding spaces.
+    const decisions = new Map();
+    for (const [key, entry] of Object.entries(state)) {
+      decisions.set(key.trim(), { ...decisions.get(key.trim()), ...entry });
+    }
+    const outdated = hooks.filter((hook) => {
+      const decision = decisions.get(hook.key);
+      return hook.enabled !== (decision?.enabled !== false) || (hook.enabled &&
+        (hook.trustStatus === "trusted") !== (decision?.trusted_hash === hook.currentHash));
+    });
+    if (outdated.length) throw stillLoaded(named(outdated));
+    const waiting = hooks.filter((hook) => hook.enabled && hook.trustStatus !== "trusted");
+    if (waiting.length) {
+      throw projectHooksError(
+        `the user has not approved ${named(waiting)} in the current form; ${CODEX_HOOKS_ADVICE}`,
+      );
+    }
+    // Codex drops a hook it cannot load and only warns. The other warnings about a
+    // project's hook file are about hooks that run.
+    const dropped = (Array.isArray(report.warnings) ? report.warnings : []).some((warning) =>
+      /[\\/]\.codex[\\/](?:hooks\.json|config\.toml)\b/u.test(warning) &&
+        !/^(?:loading|running|ignoring|clamping) /u.test(warning));
+    if (dropped) {
+      throw projectHooksError(
+        `Codex could not load every hook the project declares; ${CODEX_HOOKS_ADVICE}`,
+      );
+    }
+    if (!hooks.length) {
+      throw projectHooksError(
+        "Codex found none; check that the project declares hooks and that the user trusts it; " +
+          CODEX_HOOKS_ADVICE,
+      );
+    }
+    // Codex keeps the hooks of a loaded thread, while the reviews and subagents in it
+    // read the hook files again.
+    if (loadedFiles !== files) throw stillLoaded(`the project's hook files, with ${named(hooks)}`);
+  };
   const threadStartConfig = (args, generationState, forwarded) => {
     const config = {
       model_reasoning_effort: args.model_reasoning_effort ?? resolvedEffort,
       ...forwardedConfig(generationState, forwarded),
     };
+    if (args.project_hooks === true) Object.assign(config, projectHooksConfig());
     if (args.allow_subagents === true) {
-      config.features = { multi_agent: true };
+      config.features = { ...config.features, multi_agent: true };
       config.agents = { enabled: true };
     }
     return config;
@@ -10932,6 +11174,7 @@ async function createCodexRuntime({
       stringOrNull(started.sandbox?.type),
     approvalPolicy: started.approvalPolicy ?? null,
     ephemeral: started.thread.ephemeral ?? null,
+    projectHooks: null,
   });
   const awaitTurn = async (turn, signal, onDetach) => {
     const onAbort = () => void interruptTurn(turn, "MCP request canceled");
@@ -11040,6 +11283,7 @@ async function createCodexRuntime({
           signal,
           deadlineAt,
           forwarded,
+          provisional,
         });
         modelSettings = readModelSettings("thread_resume", null, resumed);
         workspace ??= {
@@ -11062,12 +11306,14 @@ async function createCodexRuntime({
           provisional,
           { signal, deadlineAt },
         );
+        if (args.goal !== undefined && !args.goal.trim()) provisional.goalPaused = false;
       } else {
         if (codexDaybreak) await requireDaybreak(generationState, { signal, deadlineAt });
         const ephemeral = codexDaybreak || args.ephemeral === true;
         const projectServers = args.project_mcp_servers === false
           ? await projectServersOff(generationState, args.cwd, { signal, deadlineAt })
           : undefined;
+        const config = { ...threadStartConfig(args, generationState, forwarded), ...projectServers };
         const started = await requestApp(
           generationState,
           "thread/start",
@@ -11077,10 +11323,7 @@ async function createCodexRuntime({
             cwd: args.cwd,
             sandbox: workspace.sandbox,
             approvalPolicy: resolvedApproval,
-            config: {
-              ...threadStartConfig(args, generationState, forwarded),
-              ...projectServers,
-            },
+            config,
             ephemeral,
           },
           appMutationTimeoutMs,
@@ -11100,7 +11343,10 @@ async function createCodexRuntime({
           session = readSession(started);
           if (backgroundJob) Object.assign(backgroundJob, { session, modelSettings });
         }
-        if (projectServers && !ephemeral) restrictThread(threadId, args.cwd);
+        const hooks = args.project_hooks === true;
+        if ((projectServers || hooks) && !ephemeral) {
+          restrictThread(threadId, args.cwd, { serversOff: Boolean(projectServers), hooks });
+        }
         if (codexDaybreak && (started.model !== resolvedModel || started.modelProvider !== "openai" ||
             started.thread.ephemeral !== true || started.sandbox?.type !== "readOnly" ||
             started.approvalPolicy !== "never")) {
@@ -11132,10 +11378,19 @@ async function createCodexRuntime({
             "Codex call was canceled while thread/start was in flight",
           );
         }
-        if (args.allow_subagents === true) generationState.subagentThreads.add(threadId);
         updateProvisionalTurn(provisional, { threadId });
         if (!ephemeral) rememberThreadWorkspace(threadId, args.cwd, args.sandbox);
         releaseLease = acquireThreadLease(threadId, "turn");
+        if (hooks) {
+          await requireProjectHooks(
+            generationState,
+            threadId,
+            config.hooks.state,
+            { signal, deadlineAt },
+            session,
+          );
+        }
+        if (args.allow_subagents === true) generationState.subagentThreads.add(threadId);
         await applyNativeGoal(
           generationState,
           threadId,
@@ -11188,6 +11443,7 @@ async function createCodexRuntime({
         deadlineAt,
       });
       releaseLease = undefined;
+      reactivateGoalLater(generationState, threadId, { deadlineAt, provisional });
       if (backgroundJob) {
         backgroundJob.threadId = threadId;
         backgroundJob.turnId = turnId;
@@ -11209,6 +11465,7 @@ async function createCodexRuntime({
       } else {
         retainUncertainLease(releaseLease, generationState);
       }
+      notePausedGoal(err, provisional);
       throw session ? Object.assign(err, { session, modelSettings }) : err;
     }
     if (!backgroundJob) {
@@ -11258,6 +11515,7 @@ async function createCodexRuntime({
         signal,
         deadlineAt,
         forwarded,
+        provisional,
       });
       workspace ??= {
         cwd: resumed?.thread?.cwd,
@@ -11333,6 +11591,7 @@ async function createCodexRuntime({
         deadlineAt,
       });
       releaseTurnLease = undefined;
+      reactivateGoalLater(generationState, args.threadId, { deadlineAt, provisional });
       if (backgroundJob) {
         backgroundJob.threadId = reviewThreadId;
         backgroundJob.turnId = turnId;
@@ -11356,7 +11615,7 @@ async function createCodexRuntime({
         retainUncertainLease(releaseSourceLease, generationState);
         retainUncertainLease(releaseTurnLease, generationState);
       }
-      throw err;
+      throw notePausedGoal(err, provisional);
     }
     if (!backgroundJob) {
       const outcome = await awaitForegroundResult(turn, ctx);
@@ -11725,7 +11984,8 @@ async function createCodexRuntime({
         validation,
       );
     }
-    const args = params.arguments ?? {};
+    const args = { ...params.arguments };
+    if (args.threadId) args.threadId = canonicalThreadId(args.threadId);
     // Headers of this HTTP call only; values go into the new thread's config
     // and nowhere else.
     const forwarded = collectForwardedHeaders(forwardHeaders, ctx.http?.req?.headers);
@@ -12017,6 +12277,7 @@ async function createCodexRuntime({
           tool: params.name,
         }) : undefined;
         let uncertain = false;
+        let refused = false;
         try {
           const method = params.name === "codex-goal-set" ? "thread/goal/set" :
             params.name === "codex-goal-get" ? "thread/goal/get" : "thread/goal/clear";
@@ -12035,7 +12296,9 @@ async function createCodexRuntime({
             // re-subscribe it so the continuation Codex starts there is tracked
             // and released when done. An unloaded thread only stores the goal
             // until the next codex-reply, exactly as before.
-            let resubscribe = generationState.releasedThreads.has(args.threadId) &&
+            // A loaded thread that runs the project's hooks is checked as well.
+            let resubscribe = (generationState.releasedThreads.has(args.threadId) ||
+              threadRestrictions(args.threadId)?.hooks) &&
               !threadInUse(args.threadId, provisional);
             if (confineWorkspaceToProject || resubscribe) {
               // thread/read does not load the thread. Over HTTP it proves the
@@ -12051,6 +12314,7 @@ async function createCodexRuntime({
               }
               if (resubscribe && read?.thread?.status?.type === "notLoaded") {
                 generationState.releasedThreads.delete(args.threadId);
+                generationState.hookFiles.delete(args.threadId);
                 resubscribe = false;
               }
             }
@@ -12062,9 +12326,11 @@ async function createCodexRuntime({
               const resumed = await resumeThread(generationState, args.threadId, {
                 signal: ctx.mcpReq.signal,
                 forwarded,
+                provisional,
               });
               assertWorkspaceOutsideState(resumed?.thread?.cwd);
               assertWorkspaceInsideProject(resumed?.thread?.cwd, { required: true });
+              if (provisional.goalPaused) request.status = "active";
             }
           }
           const result = await requestApp(
@@ -12088,10 +12354,13 @@ async function createCodexRuntime({
           );
         } catch (err) {
           uncertain = isUncertainMutationError(err);
-          throw err;
+          refused = err?.codexCode === "codex_project_hooks_not_active";
+          throw notePausedGoal(err, provisional);
         } finally {
           if (!uncertain) {
             forgetProvisionalTurn(provisional);
+            // Codex reads the user's next decision only when it loads the thread again.
+            if (refused) try { await releaseThread(generationState, args.threadId); } catch {}
             release();
           } else {
             retainUncertainLease(release, generationState);
@@ -12163,28 +12432,32 @@ async function createCodexRuntime({
             requestId: idKey(ctx.mcpReq.id),
             tool: params.name,
           });
+          let uncertain = false;
           try {
             try {
-              await resumeThread(generationState, args.threadId, {
-                signal: ctx.mcpReq.signal,
-                forwarded,
-              });
+              const callContext = { signal: ctx.mcpReq.signal, forwarded, provisional };
+              await resumeThread(generationState, args.threadId, callContext);
+              await reactivateGoal(generationState, args.threadId, callContext);
             } catch (err) {
-              if (err?.appServerCode === -32600 && /\bis archived\b/iu.test(err?.message ?? "")) {
-                throw appError(
-                  "codex_app_server_error",
-                  `Codex thread ${args.threadId} is archived; restore it with ` +
-                    "codex-thread-unarchive to read its history",
-                  { appServerCode: err.appServerCode },
-                );
-              }
-              throw err;
+              uncertain = isUncertainMutationError(err);
+              const archived = err?.appServerCode === -32600 &&
+                /\bis archived\b/iu.test(err?.message ?? "");
+              throw notePausedGoal(archived ? appError(
+                "codex_app_server_error",
+                `Codex thread ${args.threadId} is archived; restore it with ` +
+                  "codex-thread-unarchive to read its history",
+                { appServerCode: err.appServerCode },
+              ) : err, provisional);
             }
             thread = await readPage();
           } finally {
-            forgetProvisionalTurn(provisional);
-            try { await releaseThread(generationState, args.threadId); } catch {}
-            release();
+            if (uncertain) {
+              retainUncertainLease(release, generationState);
+            } else {
+              forgetProvisionalTurn(provisional);
+              try { await releaseThread(generationState, args.threadId); } catch {}
+              release();
+            }
           }
         }
         return toolResult(JSON.stringify(thread), { thread });

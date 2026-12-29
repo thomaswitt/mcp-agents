@@ -763,6 +763,7 @@ decides access for each turn. In `structuredContent.modelSettings`,
 | `allow_subagents` | boolean | no | Enable native in-process Codex subagents for this thread; default `false` |
 | `ephemeral` | boolean | no | Keep the thread in memory only; default `false` |
 | `project_mcp_servers` | boolean | no | `false` starts the thread without the MCP servers from the project's `.codex/config.toml`; default `true` |
+| `project_hooks` | boolean | no | `true` runs the project's Codex hooks that you approved with `/hooks`; default `false` |
 | `goal` | string | no | Set the native durable objective; `""` suppresses the server default |
 
 `codex-reply` requires `prompt` and a nonblank `threadId`. It may accept `goal`
@@ -775,14 +776,43 @@ An `ephemeral` thread is never stored. It cannot be continued with
 `codex-reply`, and Codex refuses a goal on it. If the server has a default
 goal, pass `goal: ""`.
 
-With `project_mcp_servers: false`, project instructions, rules and hooks still
-load. The bridge returns `codex_project_mcp_servers_not_disabled` and starts no
+With `project_mcp_servers: false`, project instructions and rules still load;
+project hooks run only with `project_hooks: true`. The bridge returns `codex_project_mcp_servers_not_disabled` and starts no
 turn if Codex does not report its config layers or if managed configuration
 keeps a server enabled. The setting is stored with the thread, so replies and
 reviews leave the servers out too, also after a bridge restart. If the stored
 setting is unreadable, the bridge refuses to load the thread. Such a thread
 cannot be forked or reviewed with `delivery: "detached"`, because the copy could
 lose the setting.
+
+Codex runs a project hook only after you approved it with `/hooks`, and by
+default the bridge does not pass your approvals on, so no project hook runs.
+With `project_hooks: true` it hands Codex the project hook entries under
+`[hooks.state]` in your own `config.toml`, unchanged and for this thread only.
+It never approves a hook, and your own hooks and plugin hooks stay off. In a
+linked Git worktree Codex uses the hooks and approvals of the main checkout.
+
+Before the turn starts, the bridge asks Codex which project hooks the thread
+runs with. It returns `codex_project_hooks_not_active` and starts no turn if a
+hook is new or has changed since you approved it, if Codex could not load one,
+or if Codex reports none, for example because you have not trusted the project.
+A hook you turned off is no error: it stays off and is reported with
+`active: false`.
+
+The setting is stored with the thread. Every reply and review reads your
+approvals again and repeats the check, also after a bridge restart. So does
+`codex-thread-read` when it has to load the thread. Such a thread cannot be
+forked or reviewed with `delivery: "detached"`.
+
+Codex continues an active goal as soon as it loads a thread, before the bridge
+can check the hooks. So the bridge pauses the goal and makes it active again
+once Codex has accepted the reply or review. If the call fails, the goal can
+stay paused, and the error message says so.
+
+A thread that is still loaded keeps its hooks as they were. If you have changed
+your approvals or the project's hook files since then, the bridge refuses the
+call. Try again, or start a new thread if this one was started with
+`allow_subagents: true`, because such a thread stays loaded.
 
 With `ephemeral: true` or `project_mcp_servers: false`, the bridge compares
 Codex's answer with the request before it sends the prompt: working directory,
@@ -826,11 +856,13 @@ failed, except an authentication failure.
   "cwd": "/Users/me/project",
   "sandbox": "read-only",
   "approvalPolicy": "never",
-  "ephemeral": false
+  "ephemeral": false,
+  "projectHooks": [{ "event": "preToolUse", "matcher": "Bash", "active": true }]
 }
 ```
 
-A value Codex did not report is `null`. The object is on the blocking result, on
+`projectHooks` lists the project's hooks as Codex reported them, and is `null`
+without `project_hooks: true`. A value Codex did not report is `null`. The object is on the blocking result, on
 the start, status and result answers of a job, and on any error after the
 thread was started.
 
@@ -892,7 +924,7 @@ ${XDG_STATE_HOME:-$HOME/.local/state}/mcp-agents/codex/
 The durable allowlist contains sessions, archived sessions, Codex's native
 thread-writer locks, the native goal store, wrapper operation leases, retention
 metadata, content-free bridge sidecars, and `thread-restrictions/`, which names
-the threads started with `project_mcp_servers: false`. General App Server SQLite state,
+the threads started with `project_mcp_servers: false` or `project_hooks: true`. General App Server SQLite state,
 logs, config, cache, and auth snapshots remain in private per-generation homes
 and are removed after the child exits.
 
@@ -1034,8 +1066,9 @@ The minimal config strips the MCP servers of the user's own Codex config, unless
 the operator names them in the allowlist described below. A
 served project's `.codex/config.toml` is a separate layer: once Codex trusts the
 project (through inherited trust or its native trust behavior),
-that project's MCP servers, hooks, and rules load for its threads, and every
-loaded thread runs its own MCP server processes. The bridge therefore releases
+that project's MCP servers and rules load for its threads, and every loaded
+thread runs its own MCP server processes. Its hooks run only with
+`project_hooks: true`. The bridge therefore releases
 each thread whose work is finished; see
 [Progress, cancellation, and jobs](#codex-app-server-backed-mcp).
 

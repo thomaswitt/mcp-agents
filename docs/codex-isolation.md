@@ -10,7 +10,8 @@ Copy `auth.json` and `models_cache.json`. Mirror explicit Fast mode, project
 trust decisions and the selected provider under the rules below. Keep all
 unrelated config, MCP servers, logs and general SQLite state private.
 
-- Parse the source config once per generation. Re-read all explicit
+- Parse the source config once per generation; only hook approvals are read
+  again for each thread (see below). Re-read all explicit
   `projects.<path>.trust_level` entries, preserving both `trusted` and
   `untrusted` with native path matching and no trust write-back.
 - Missing config adds no trust or provider. Unreadable or invalid config,
@@ -58,6 +59,35 @@ alone, and does not cover servers from plugins a project turns on.
   before the bridge could write a record for it.
 - Never pass on Codex's config errors for such a thread. They quote the faulty
   line, which can hold a secret.
+
+`project_hooks: true` sets `features.hooks = true` in the thread's config and
+passes on the source config's `[hooks.state]` entries for project hook files.
+Codex accepts approvals only from user config and thread config.
+
+- Never write, change or invent an approval. Leave out the entries for the
+  user's own hooks and for plugins; without an entry Codex skips those hooks.
+- Leave the matching to Codex. It applies an entry only to the hook with the
+  same file, event and position, and it validates which main checkout a linked
+  worktree belongs to.
+- Read the approvals for every thread load, so a decision made with `/hooks`
+  counts without a bridge restart. Config that cannot be read is no approval.
+- Codex skips an unapproved, changed or broken hook without an error. Ask
+  `hooks/list` for the loaded thread before every turn, and refuse when a hook
+  that is not turned off is not `trusted`, when a warning says that Codex
+  dropped one, or when there is none.
+- Keep the setting in the thread's record and refuse copies, as above. The
+  record has version 2, which bridges before 0.56.0 refuse to load.
+- Codex continues an active goal right after `thread/resume`. Pause the goal
+  before loading such a thread and reactivate it only once Codex has accepted
+  the turn, review or goal change. Leave it paused after a failed load, since
+  Codex may have loaded the thread anyway, and say so in the error. When the
+  goal cannot be read, load the thread with `features.goals = false`.
+- Codex ignores new config for a thread that is still loaded. Compare the
+  reported state and hash of each hook with the current approvals, and refuse
+  when they differ. Reviews and subagents in such a thread read the hook files
+  again, so refuse as well when those files changed since the thread was loaded.
+- Check the workspace in the record against the project root before touching
+  the goal or loading the thread.
 
 ## Remote server allowlist
 

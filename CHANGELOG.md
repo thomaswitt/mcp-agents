@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.56.0] - 2026-12-29
+
+### Added
+
+- `codex` and `codex-start` accept `project_hooks: true` to run the project's
+  Codex hooks that you approved with `/hooks`. The bridge passes your approvals
+  on unchanged and never approves a hook itself. No turn starts while a project
+  hook is new or changed, or when Codex reports none
+  (`codex_project_hooks_not_active`). Replies and reviews repeat the check with
+  your current approvals, and such a thread cannot be forked. An active goal of
+  such a thread is paused until Codex has accepted the reply or review.
+- `structuredContent.session.projectHooks` lists the event, matcher and state
+  of each project hook as Codex reported it.
+
+### Fixed
+
+- The documentation said that project hooks load in bridge threads. Codex skips
+  them there unless the thread was started with `project_hooks: true`.
+- A thread ID in another spelling of the same UUID, such as uppercase, now means
+  the same thread for leases, running turns and unloading as well.
+
 ## [0.55.0] - 2026-12-28
 
 ### Added
