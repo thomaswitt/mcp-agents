@@ -63,7 +63,7 @@ const VERSION = JSON.parse(
 const LOCAL_REQUIRE = createRequire(import.meta.url);
 
 const DEFAULT_TIMEOUT_MS = 300_000;
-const DEFAULT_CLAUDE_TIMEOUT_MS = 900_000;
+const DEFAULT_CLAUDE_TIMEOUT_MS = 3_600_000;
 const DEFAULT_CLAUDE_JOB_TIMEOUT_MS = 7_200_000;
 const DEFAULT_CODEX_TIMEOUT_MS = 7_200_000;
 const CLI_VERSION_PROBE_TIMEOUT_MS = 3_000;
@@ -1163,6 +1163,8 @@ Options:
                                  [env: ${BROWSER_ALLOWED_URL_PATTERN_ENV}]
   --timeout <seconds>            Default timeout per call
                                  [default: codex ${DEFAULT_CODEX_TIMEOUT_MS / 1000}, claude ${DEFAULT_CLAUDE_TIMEOUT_MS / 1000}, browser ${DEFAULT_BROWSER_ACQUIRE_TIMEOUT_MS / 1000}, gemini ${DEFAULT_TIMEOUT_MS / 1000}]
+                                 Also overrides the claude-start deadline
+                                 [default: ${DEFAULT_CLAUDE_JOB_TIMEOUT_MS / 1000}]
                                  browser reserves ${(DEFAULT_BROWSER_IDENTITY_TIMEOUT_MS + BROWSER_ACQUIRE_RESERVE_MS) / 1000}s of this budget for
                                  identity plus the first tool call; a smaller
                                  value is rejected at startup

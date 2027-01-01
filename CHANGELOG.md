@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.58.0] - 2027-01-01
+
+### Changed
+
+- Direct `claude_code` calls now default to one hour, up from 15 minutes.
+  Background reviews still default to two hours. If you use the previous
+  Codex example, raise `tool_timeout_sec` from 960 to 3660 so Codex waits
+  for the full hour and can receive the result.
+
 ## [0.57.0] - 2026-12-29
 
 ### Added

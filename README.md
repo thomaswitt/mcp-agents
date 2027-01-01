@@ -136,7 +136,7 @@ Add the Claude provider to `~/.codex/config.toml`:
 [mcp_servers.claude-code]
 command = "mcp-agents"
 args = ["--provider", "claude"]
-tool_timeout_sec = 960
+tool_timeout_sec = 3660
 ```
 
 Restart Codex, then verify the server is listed:
@@ -152,7 +152,7 @@ Ask Codex for an independent Claude review, for example:
 
 For substantial reviews, Codex should use `claude-start` →
 `claude-status` → `claude-result`. For short requests, call `claude_code` with
-just the prompt. Omit `timeout_ms` to use the 900-second default.
+just the prompt. Omit `timeout_ms` to use the one-hour default.
 To [restrict Claude models](#restricting-claude-models), add a filter to
 `args`, for example `["--provider", "claude", "--claude-deny-models", "fable"]`.
 
@@ -613,7 +613,7 @@ review tools:
 [mcp_servers.claude-code]
 command = "mcp-agents"
 args = ["--provider", "claude"]
-tool_timeout_sec = 960
+tool_timeout_sec = 3660
 
 [mcp_servers.claude-code.tools.claude-start]
 approval_mode = "approve"
@@ -628,10 +628,10 @@ approval_mode = "approve"
 approval_mode = "approve"
 ```
 
-The 960-second client timeout preserves compatibility with the blocking
-900-second `claude_code` tool. Background reviews do not keep one MCP request
-open: `claude-start` returns immediately, and each `claude-status` poll lasts at
-most 60 seconds.
+The 3,660-second client timeout gives Codex one extra minute to receive the
+result of a one-hour `claude_code` call. Background reviews can run for two
+hours by default. `claude-start` returns immediately, and each `claude-status`
+poll lasts at most 60 seconds.
 
 ### Run from a source checkout
 
@@ -1507,8 +1507,9 @@ disconnect cancels active work.
 
 The server allows eight active and 32 retained jobs, keeps terminal jobs for
 one hour, pages results at 32,768 Unicode code points, and rejects a final
-result over 10 MiB. Background reviews have a bridge-owned two-hour deadline;
-operators can replace it with `--timeout <seconds>` at server startup.
+result over 10 MiB. At startup, `--timeout <seconds>` overrides both the
+one-hour `claude_code` default and the two-hour `claude-start` deadline.
+To change just one direct call, pass `timeout_ms` on that call.
 
 `claude_code` and `claude-start` use `xhigh` effort. To select a model for one
 call, pass its exact ID, for example `"model": "claude-sonnet-5-5"`.
@@ -1550,7 +1551,7 @@ working directory and the available tools.
 | --- | --- | --- | --- |
 | `prompt` | `string` | yes | Prompt sent to Claude Code |
 | `model` | `string` | no | One of the [permitted model IDs](#restricting-claude-models), defaulting to Opus 5.6 when permitted |
-| `timeout_ms` | `integer` | no | Timeout in milliseconds; default 900,000 / 15 minutes |
+| `timeout_ms` | `integer` | no | Timeout in milliseconds, default 3,600,000 (one hour) |
 | `single_attempt` | `boolean` | no | Start the CLI once and return an empty answer or quota error as an error; default `false` |
 | `permission_modes` | `string[]` | no | Permission modes the caller accepts, such as `["plan"]`; not supported on Windows |
 

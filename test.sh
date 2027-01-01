@@ -1568,7 +1568,7 @@ test_cli_flag "--help explains Codex retention scope" "--help" "vscode sessions 
 test_cli_flag "--help shows goal flag"      "--help"    "Native durable goal"
 test_cli_flag "--help shows browser provider" "--help" "browser_lease_command"
 test_cli_flag "--help shows browser downstream fallback" "--help" "npx chrome-devtools-mcp@latest"
-test_cli_flag "--help shows provider timeout defaults" "--help" "claude 900, browser 600, gemini 300"
+test_cli_flag "--help shows provider timeout defaults" "--help" "claude 3600, browser 600, gemini 300"
 test_cli_flag "--help shows additive stdio and HTTP transports" "--help" "--transport <stdio|http>"
 test_cli_flag "--help shows the HTTP runtime idle timeout" "--help" "--http-runtime-idle-timeout"
 test_cli_flag "--help shows the HTTP auth helper" "--help" "http-auth-headers"
@@ -1824,8 +1824,8 @@ for p in claude gemini; do
 done
 
 # ---------- Claude provider ----------
-test_tools_list "tools/list --provider claude → claude_code (900s default)" \
-  "claude" "claude_code" "900000"
+test_tools_list "tools/list --provider claude → claude_code (3600s default)" \
+  "claude" "claude_code" "3600000"
 test_tools_list "tools/list --provider claude honors --timeout override" \
   "claude" "claude_code" "7000" "7"
 test_handshake  "handshake --provider claude → claude_code"  "claude" "claude_code"
@@ -1834,6 +1834,7 @@ test_claude_tools_schema "Claude tools/list advertises the complete one-shot job
     ["claude-cancel","claude-result","claude-start","claude-status","claude_code","ping"]'
 test_claude_tools_schema "Claude job tools expose closed operational schemas" \
   '(.result.tools | map({key:.name,value:.}) | from_entries) as $t |
+   ($t["claude-start"].description | contains("7200000ms")) and
    (($t["claude-start"].inputSchema |
       (.additionalProperties == false) and
       (.required == ["prompt","cwd"]) and
@@ -1866,7 +1867,7 @@ test_claude_tools_schema "legacy claude_code keeps prompt and caller timeout com
    ($s.properties.model.default == "claude-opus-5-6") and
    ($s.properties.model.enum == ["claude-opus-5-6","claude-opus-5-5","claude-sonnet-5-5","claude-fable-5-2"]) and
    ($s.properties.timeout_ms.minimum == 1) and
-   ($s.properties.timeout_ms.default == 900000) and
+   ($s.properties.timeout_ms.default == 3600000) and
    ($s.properties.timeout_ms.description | contains("Omit"))'
 
 # ---------- Gemini provider ----------
