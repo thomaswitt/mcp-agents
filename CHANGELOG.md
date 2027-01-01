@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.59.0] - 2027-01-01
+
+### Changed
+
+- Direct `claude_code` and `gemini` calls now default to two hours, matching
+  Codex and background Claude reviews. Set `tool_timeout_sec = 7500` for
+  each server in Codex or `"timeout": 7500000` in Claude Code to allow five
+  extra minutes for the response. Explicit timeouts still take precedence.
+
 ## [0.58.0] - 2027-01-01
 
 ### Changed

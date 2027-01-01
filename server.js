@@ -62,10 +62,7 @@ const VERSION = JSON.parse(
 ).version;
 const LOCAL_REQUIRE = createRequire(import.meta.url);
 
-const DEFAULT_TIMEOUT_MS = 300_000;
-const DEFAULT_CLAUDE_TIMEOUT_MS = 3_600_000;
-const DEFAULT_CLAUDE_JOB_TIMEOUT_MS = 7_200_000;
-const DEFAULT_CODEX_TIMEOUT_MS = 7_200_000;
+const DEFAULT_TIMEOUT_MS = 7_200_000;
 const CLI_VERSION_PROBE_TIMEOUT_MS = 3_000;
 const DEFAULT_GEMINI_MODEL = "gemini-4-neon-high";
 const GEMINI_MODEL_PATTERN = /^(?:neon|gemini-[a-z0-9][a-z0-9._-]*)$/;
@@ -498,7 +495,6 @@ const CLI_BACKENDS = {
       "stream-json",
       "--verbose",
     ],
-    defaultTimeoutMs: DEFAULT_CLAUDE_TIMEOUT_MS,
   },
   gemini: {
     command: "agy",
@@ -526,7 +522,6 @@ const CLI_BACKENDS = {
   },
   browser: {
     passthrough: true,
-    defaultTimeoutMs: DEFAULT_BROWSER_ACQUIRE_TIMEOUT_MS,
   },
 };
 
@@ -1162,9 +1157,8 @@ Options:
                                  Repeatable opt-in URL allow pattern
                                  [env: ${BROWSER_ALLOWED_URL_PATTERN_ENV}]
   --timeout <seconds>            Default timeout per call
-                                 [default: codex ${DEFAULT_CODEX_TIMEOUT_MS / 1000}, claude ${DEFAULT_CLAUDE_TIMEOUT_MS / 1000}, browser ${DEFAULT_BROWSER_ACQUIRE_TIMEOUT_MS / 1000}, gemini ${DEFAULT_TIMEOUT_MS / 1000}]
-                                 Also overrides the claude-start deadline
-                                 [default: ${DEFAULT_CLAUDE_JOB_TIMEOUT_MS / 1000}]
+                                 [default: codex, claude and gemini ${DEFAULT_TIMEOUT_MS / 1000}, browser ${DEFAULT_BROWSER_ACQUIRE_TIMEOUT_MS / 1000}]
+                                 Also sets the deadline for background jobs
                                  browser reserves ${(DEFAULT_BROWSER_IDENTITY_TIMEOUT_MS + BROWSER_ACQUIRE_RESERVE_MS) / 1000}s of this budget for
                                  identity plus the first tool call; a smaller
                                  value is rejected at startup
@@ -7990,7 +7984,7 @@ async function createCodexRuntime({
   const resolvedNetwork = workspaceNetworkAccess ??
     DEFAULT_CODEX_WORKSPACE_NETWORK_ACCESS;
   const resolvedIdleMs = idleTimeoutMs ?? DEFAULT_CODEX_IDLE_TIMEOUT_MS;
-  const resolvedHardMs = hardTimeoutMs ?? DEFAULT_CODEX_TIMEOUT_MS;
+  const resolvedHardMs = hardTimeoutMs ?? DEFAULT_TIMEOUT_MS;
   const cancelGraceMs = cancelGraceOverrideMs ?? testTunableMs(
     "MCP_AGENTS_CODEX_CANCEL_GRACE_MS",
     DEFAULT_CODEX_CANCEL_GRACE_MS,
@@ -13263,16 +13257,13 @@ async function main() {
   };
   fatalShutdown = beginShutdown;
 
-  const effectiveTimeout =
-    defaultTimeoutMs ?? backend.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const claudeJobTimeout =
-    defaultTimeoutMs ?? DEFAULT_CLAUDE_JOB_TIMEOUT_MS;
+  const effectiveTimeout = defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS;
   const claudeModels = providerName === "claude" ? resolveClaudeModels(claudeModelFilters) : undefined;
   if (providerName === "claude") {
     claudeJobs = createClaudeJobRuntime({
       command: backend.command,
       models: claudeModels,
-      hardTimeoutMs: claudeJobTimeout,
+      hardTimeoutMs: effectiveTimeout,
       activeChildren,
       onChildSettled: maybeFinalizeShutdown,
       isShuttingDown: () => shutdownStarted,
@@ -13315,10 +13306,9 @@ async function main() {
     timeout_ms: {
       type: "integer",
       minimum: 1,
-      ...(providerName === "claude" ? {
-        default: effectiveTimeout,
-        description: `Omit to use the ${effectiveTimeout}ms default. Override only for an explicit deadline. Use claude-start for long reviews.`,
-      } : { description: `Optional timeout override (default ${effectiveTimeout}ms)` }),
+      default: effectiveTimeout,
+      description: `Omit to use the ${effectiveTimeout}ms default. Override only for an explicit deadline.` +
+        (providerName === "claude" ? " Use claude-start for long reviews." : ""),
     },
     model: claudeModels?.property ?? {
       type: "string",

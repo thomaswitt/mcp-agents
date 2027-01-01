@@ -136,7 +136,7 @@ Add the Claude provider to `~/.codex/config.toml`:
 [mcp_servers.claude-code]
 command = "mcp-agents"
 args = ["--provider", "claude"]
-tool_timeout_sec = 3660
+tool_timeout_sec = 7500
 ```
 
 Restart Codex, then verify the server is listed:
@@ -152,7 +152,7 @@ Ask Codex for an independent Claude review, for example:
 
 For substantial reviews, Codex should use `claude-start` →
 `claude-status` → `claude-result`. For short requests, call `claude_code` with
-just the prompt. Omit `timeout_ms` to use the one-hour default.
+just the prompt. Omit `timeout_ms` to use the two-hour default.
 To [restrict Claude models](#restricting-claude-models), add a filter to
 `args`, for example `["--provider", "claude", "--claude-deny-models", "fable"]`.
 
@@ -167,7 +167,7 @@ Add the Gemini provider to `~/.codex/config.toml` and restart Codex.
 [mcp_servers.gemini]
 command = "mcp-agents"
 args = ["--provider", "gemini"]
-tool_timeout_sec = 360
+tool_timeout_sec = 7500
 ```
 
 Ask Codex to call `gemini` with the prompt `/model` to check the selected
@@ -613,7 +613,7 @@ review tools:
 [mcp_servers.claude-code]
 command = "mcp-agents"
 args = ["--provider", "claude"]
-tool_timeout_sec = 3660
+tool_timeout_sec = 7500
 
 [mcp_servers.claude-code.tools.claude-start]
 approval_mode = "approve"
@@ -628,10 +628,10 @@ approval_mode = "approve"
 approval_mode = "approve"
 ```
 
-The 3,660-second client timeout gives Codex one extra minute to receive the
-result of a one-hour `claude_code` call. Background reviews can run for two
-hours by default. `claude-start` returns immediately, and each `claude-status`
-poll lasts at most 60 seconds.
+Claude, Gemini and Codex calls and background jobs default to two hours.
+Set `tool_timeout_sec = 7500` on each MCP server in Codex to allow five
+extra minutes for the response. Background jobs return immediately with a
+job ID. Each `claude-status` poll lasts at most 60 seconds.
 
 ### Run from a source checkout
 
@@ -651,7 +651,7 @@ For a personal bridge launched directly from a checkout:
         "0"
       ],
       "env": {},
-      "timeout": 3600000
+      "timeout": 7500000
     }
   }
 }
@@ -1507,8 +1507,8 @@ disconnect cancels active work.
 
 The server allows eight active and 32 retained jobs, keeps terminal jobs for
 one hour, pages results at 32,768 Unicode code points, and rejects a final
-result over 10 MiB. At startup, `--timeout <seconds>` overrides both the
-one-hour `claude_code` default and the two-hour `claude-start` deadline.
+result over 10 MiB. At startup, `--timeout <seconds>` overrides the two-hour
+default for both `claude_code` and `claude-start`.
 To change just one direct call, pass `timeout_ms` on that call.
 
 `claude_code` and `claude-start` use `xhigh` effort. To select a model for one
@@ -1551,7 +1551,7 @@ working directory and the available tools.
 | --- | --- | --- | --- |
 | `prompt` | `string` | yes | Prompt sent to Claude Code |
 | `model` | `string` | no | One of the [permitted model IDs](#restricting-claude-models), defaulting to Opus 5.6 when permitted |
-| `timeout_ms` | `integer` | no | Timeout in milliseconds, default 3,600,000 (one hour) |
+| `timeout_ms` | `integer` | no | Timeout in milliseconds, default 7,200,000 (two hours) |
 | `single_attempt` | `boolean` | no | Start the CLI once and return an empty answer or quota error as an error; default `false` |
 | `permission_modes` | `string[]` | no | Permission modes the caller accepts, such as `["plan"]`; not supported on Windows |
 
@@ -1612,7 +1612,7 @@ that the bridge removes afterwards. Include any relevant code in the prompt.
 | --- | --- | --- | --- |
 | `prompt` | `string` | yes | Prompt sent to `agy` |
 | `model` | `string` | no | A `gemini-*` ID from `agy models` or the alias `neon` for `gemini-4-neon-high` |
-| `timeout_ms` | `integer` | no | Timeout in milliseconds; default 300,000 / 5 minutes |
+| `timeout_ms` | `integer` | no | Timeout in milliseconds, default 7,200,000 (two hours) |
 | `output_schema` | `object` | no | JSON Schema for the answer; see [structured output](#structured-output) |
 | `account` | `string` | no | Account `agy` must be signed in with |
 

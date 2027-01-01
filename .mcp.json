@@ -5,7 +5,9 @@
       "args": [
         "server.js",
         "--provider",
-        "codex"
+        "codex",
+        "--codex_idle_timeout",
+        "0"
       ],
       "env": {},
       "timeout": 7500000
@@ -17,7 +19,8 @@
         "--provider",
         "gemini"
       ],
-      "env": {}
+      "env": {},
+      "timeout": 7500000
     }
   }
 }

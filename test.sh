@@ -274,6 +274,7 @@ try {
     assert.deepEqual(schema.required, ["prompt"]);
     assert.equal(schema.properties.model.type, "string");
     assert.equal(schema.properties.model.default, defaultModel);
+    assert.equal(schema.properties.timeout_ms.default, 7_200_000);
     const prompt = "one prompt with spaces";
     const call = (model) => client.callTool({ name: expectedTool, arguments: { prompt, model } });
     for (const model of ["--bad", null, " ", 42]) {
@@ -739,6 +740,11 @@ const cases = {
     const modelSettings = { model: { requested: neon, reported: neon, status: "confirmed" } };
     assert.deepEqual(got.data, { output: { word: "OK" }, session, modelSettings });
     assert.deepEqual(JSON.parse(got.text), { word: "OK" });
+
+    got = await call([{ lines: good }], structured);
+    assert.ok(!got.isError, got.text);
+    const defaultArgs = got.log.at(-1).argv;
+    assert.equal(defaultArgs[defaultArgs.indexOf("--print-timeout") + 1], "7200s");
 
     // The output is passed on as it came, even when it breaks the schema.
     for (const output of [{ other: [1, { a: null }] }, [], "text", 0, false, null]) {
@@ -1568,7 +1574,7 @@ test_cli_flag "--help explains Codex retention scope" "--help" "vscode sessions 
 test_cli_flag "--help shows goal flag"      "--help"    "Native durable goal"
 test_cli_flag "--help shows browser provider" "--help" "browser_lease_command"
 test_cli_flag "--help shows browser downstream fallback" "--help" "npx chrome-devtools-mcp@latest"
-test_cli_flag "--help shows provider timeout defaults" "--help" "claude 3600, browser 600, gemini 300"
+test_cli_flag "--help shows provider timeout defaults" "--help" "codex, claude and gemini 7200, browser 600"
 test_cli_flag "--help shows additive stdio and HTTP transports" "--help" "--transport <stdio|http>"
 test_cli_flag "--help shows the HTTP runtime idle timeout" "--help" "--http-runtime-idle-timeout"
 test_cli_flag "--help shows the HTTP auth helper" "--help" "http-auth-headers"
@@ -1824,8 +1830,8 @@ for p in claude gemini; do
 done
 
 # ---------- Claude provider ----------
-test_tools_list "tools/list --provider claude → claude_code (3600s default)" \
-  "claude" "claude_code" "3600000"
+test_tools_list "tools/list --provider claude → claude_code (7200s default)" \
+  "claude" "claude_code" "7200000"
 test_tools_list "tools/list --provider claude honors --timeout override" \
   "claude" "claude_code" "7000" "7"
 test_handshake  "handshake --provider claude → claude_code"  "claude" "claude_code"
@@ -1867,12 +1873,14 @@ test_claude_tools_schema "legacy claude_code keeps prompt and caller timeout com
    ($s.properties.model.default == "claude-opus-5-6") and
    ($s.properties.model.enum == ["claude-opus-5-6","claude-opus-5-5","claude-sonnet-5-5","claude-fable-5-2"]) and
    ($s.properties.timeout_ms.minimum == 1) and
-   ($s.properties.timeout_ms.default == 3600000) and
+   ($s.properties.timeout_ms.default == 7200000) and
    ($s.properties.timeout_ms.description | contains("Omit"))'
 
 # ---------- Gemini provider ----------
-test_tools_list "tools/list --provider gemini → gemini (300s default)" \
-  "gemini" "gemini" "300000"
+test_tools_list "tools/list --provider gemini → gemini (7200s default)" \
+  "gemini" "gemini" "7200000"
+test_tools_list "tools/list --provider gemini honors --timeout override" \
+  "gemini" "gemini" "7000" "7"
 test_handshake  "handshake --provider gemini → gemini"  "gemini" "gemini"
 
 # ========== Integration tests (call real CLIs) ==========
