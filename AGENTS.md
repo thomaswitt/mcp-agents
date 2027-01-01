@@ -93,11 +93,14 @@ Maintain `CHANGELOG.md` following [Keep a Changelog](https://keepachangelog.com/
 1. Update version in `package.json`
 2. Add entry to `CHANGELOG.md`
 3. Run `npm install` to sync `package-lock.json`
-4. Run tests: `SKIP_INTEGRATION=1 ./test.sh`
+4. Stage the release files, check for unstaged changes with `git diff --exit-code`,
+   and record the tree ID with `git write-tree`. Run `SKIP_INTEGRATION=1 ./test.sh`
+   once for that tree. Reuse a passing run for the same tree.
 5. Commit: `git commit -m "<see commit message instructions below"`
 6. Tag: `git tag -a v0.x.y -m "v0.x.y"`
-7. Verify the worktree is clean and the tag points at `HEAD`, then rerun
-   `SKIP_INTEGRATION=1 ./test.sh` on that exact release commit
+7. Verify the worktree is clean, `git rev-parse 'v0.x.y^{commit}'` matches
+   `HEAD`, and `git rev-parse 'v0.x.y^{tree}'` matches the tested tree ID.
+   Creating a commit or tag alone never requires a second test run.
 8. Push: `git push --follow-tags` (only allowed manually)
 9. Publish a GitHub Release for every new version. The manual tag push
    triggers `.github/workflows/release.yml`. It uses the existing tag as
