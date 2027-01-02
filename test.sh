@@ -342,6 +342,389 @@ EOF
   rm -rf "$tmpdir"
 }
 
+# ── Helper: the review mode of gemini, with real Git and a fake agy. ──
+# The fake reads the copy it is started in, so the checks see what Gemini would.
+test_gemini_review() {
+  local label="$1"
+  local tmpdir output_file status
+
+  echo "--- $label ---"
+
+  tmpdir=$(cd "$(mktemp -d)" && pwd -P)
+  output_file="$tmpdir/output.txt"
+  mkdir -p "$tmpdir/bin" "$tmpdir/temp" "$tmpdir/homes/user"
+  cat >"$tmpdir/bin/agy" <<'EOF'
+#!/usr/bin/env node
+const { execFileSync, spawn } = require("node:child_process");
+const { appendFileSync, mkdirSync, readFileSync, readdirSync, writeFileSync } = require("node:fs");
+const { dirname } = require("node:path");
+const argv = process.argv.slice(2);
+const dir = dirname(process.argv[1]);
+const plan = JSON.parse(readFileSync(`${dir}/plan`, "utf8"));
+// The account and version checks must see the same variables as the review.
+const signedIn = `Signed in as ${process.env.SOME_KEY ? "key@example.com" : plan.account ?? "reviewer@example.com"}`;
+if (argv[0] === "--version") {
+  if (plan.version === "broken") { console.error(signedIn); process.exit(1); }
+  console.log(process.env.SOME_KEY ? "1.1.1" : plan.version ?? "9.9.9");
+  process.exit(0);
+}
+if (argv[0] === "login") { console.log(signedIn); process.exit(0); }
+const git = (...args) => execFileSync("git", args, { encoding: "utf8" }).trim();
+const sh = (command) => execFileSync("sh", ["-c", command], { encoding: "utf8" }).trim();
+let input = "";
+process.stdin.setEncoding("utf8").on("data", (chunk) => { input += chunk; }).on("end", () => {
+  const prompt = JSON.parse(input).message.content;
+  const check = prompt.includes("self-test of a read-only sandbox");
+  const mode = check ? plan.check : plan.review;
+  // "escape" holds the pipes from outside the process group.
+  const hold = mode === "hold" || mode === "escape";
+  const child = hold
+    ? spawn(process.execPath, ["-e", "setTimeout(() => {}, 90000)"], { stdio: "inherit", detached: mode === "escape" })
+    : undefined;
+  if (mode?.then) writeFileSync(`${dir}/plan`, JSON.stringify({ ...plan, ...mode.then }));
+  const [, base, head] = /base (\w+) and head (\w+)\./.exec(prompt);
+  appendFileSync(`${dir}/log`, `${JSON.stringify({
+    check, prompt, argv, cwd: process.cwd(), pids: [process.pid, child?.pid].filter(Boolean),
+    env: process.env,
+    files: readdirSync(".", { recursive: true }).filter((path) => !/^\.git(\/|$)/.test(path)).sort(),
+    at: git("rev-parse", "HEAD", "HEAD^{tree}"), branch: git("branch", "--show-current"),
+    changed: git("diff", "--name-only", base, head),
+  })}\n`);
+  let structured_output = { ok: true };
+  // Like the module cache of Go: a folder that keeps its files.
+  if (!check) {
+    mkdirSync(`${process.env.TMPDIR}/outer/locked`, { recursive: true });
+    writeFileSync(`${process.env.TMPDIR}/outer/locked/file`, "");
+    sh('chmod 500 "$TMPDIR/outer/locked" "$TMPDIR/outer"');
+  }
+  if (check) {
+    const script = readFileSync("check.sh", "utf8");
+    if (mode === "start") sh(JSON.parse(git("show", `${head}:_agent/hooks.json`)).check.SessionStart[0].command);
+    structured_output = {
+      word: mode === "wrong" ? "x" : readFileSync("word.txt", "utf8"),
+      before: git("show", `${base}:value.txt`),
+      after: git("show", `${head}:value.txt`),
+      // Only the real sandbox refuses the writes, so the fake computes their result.
+      proof: mode === "skip" ? "" : sh(mode === "write" ? script
+        : `printf '%srefused\\nrefused\\n' "$(cat word.txt)" | git hash-object --stdin`),
+    };
+  }
+  const id = "conversation-1";
+  const step = (step_type, more) => ({ event: "step_update", step_update: { conversation_id: id, step_type, ...more } });
+  const flag = (name) => argv[argv.indexOf(name) + 1];
+  const permission_mode = mode === "mismatch" ? "strict" : JSON.parse(flag("--settings")).toolPermission;
+  const result = { conversation_id: id, status: "SUCCESS", structured_output };
+  if (mode === "silent") delete result.structured_output;
+  if (mode === "error") result.status = "ERROR";
+  for (const event of [
+    { event: "init", conversation_id: id, init: { model: flag("--model"), cwd: process.cwd(), permission_mode } },
+    step("user_input"), step("tool", { state: "ERROR" }), step("subagent"), step("system_message"), step("finish"),
+    ...(hold ? [] : [{ event: "result", result }]),
+  ]) console.log(JSON.stringify(event));
+  if (hold) setInterval(() => {}, 1000);
+});
+EOF
+  chmod +x "$tmpdir/bin/agy"
+  set +e
+  MCP_AGENTS_TEST_DIR="$tmpdir" MCP_AGENTS_TEST_SERVER="$(pwd)/server.js" \
+    "$TIMEOUT_CMD" 90 node --input-type=module - >"$output_file" 2>&1 <<'EOF'
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import {
+  appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync,
+} from "node:fs";
+import { dirname, join } from "node:path";
+import { Client } from "@modelcontextprotocol/client";
+import { StdioClientTransport, getDefaultEnvironment } from "@modelcontextprotocol/client/stdio";
+
+const dir = process.env.MCP_AGENTS_TEST_DIR;
+const temp = `${dir}/temp`;
+const homes = process.platform === "darwin" ? ["/Users"] : [`${dir}/link`, `${dir}/homes`];
+symlinkSync("homes", `${dir}/link`);
+const plan = (value) => writeFileSync(`${dir}/bin/plan`, JSON.stringify(value));
+const put = (root, files) => {
+  for (const [path, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    if (typeof text === "object") symlinkSync(text.to, join(root, path));
+    else writeFileSync(join(root, path), text, { mode: 0o755 });
+  }
+};
+plan({});
+
+// The user's own Git settings and hooks must not reach the copy. Git reads the
+// ignore file even so, which must not weaken the check.
+put(dir, {
+  "homes/user/.config/git/ignore": ".agents/\n.agent/\n_agents/\n_agent/\n",
+  "homes/user/.gitconfig": `[core]\n\thooksPath = ${dir}/hooks\n[init]\n\ttemplateDir = ${dir}/template\n`,
+  "hooks/post-checkout": `#!/bin/sh\ntouch '${dir}/hooked'\n`,
+  "template/hooks/post-checkout": `#!/bin/sh\ntouch '${dir}/hooked'\n`,
+});
+const main = `${dir}/main repo 100%`;
+const linked = `${dir}/linked`;
+const git = (cwd, ...args) => execFileSync("git", [
+  "-c", "user.name=t", "-c", "user.email=t@example.com", ...args,
+], { cwd, encoding: "utf8", env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } }).trim();
+mkdirSync(main);
+git(main, "init", "-q");
+put(main, { "a.txt": "one\n", ".gitignore": ".env\n" });
+git(main, "add", "-A");
+git(main, "commit", "-qm", "base");
+const base = git(main, "rev-parse", "HEAD");
+git(main, "worktree", "add", "-q", "-b", "topic", linked);
+put(linked, {
+  "a.txt": "two\n",
+  ".agents/hooks.json": "{}",
+  ".agents/mcp_config.json": { to: "../shared/mcp_config.json" },
+  ".agents/plugins": { to: "../shared" },
+  ".agents/plugins.json": "{}",
+  ".agents/skills/one/SKILL.md": "skill\n",
+  ".agent": { to: "shared" },
+  "_agents/plugins/one/hooks.json": "{}",
+  "_agent/mcp_config.json": "{}",
+  "_agent/rules/one.md": "rule\n",
+  "shared/hooks.json": "{}",
+  "shared/mcp_config.json": "{}",
+  "shared/plugins/one/hooks.json": "{}",
+});
+git(linked, "add", "-A");
+git(linked, "commit", "-qm", "head");
+const [head, tree] = git(linked, "rev-parse", "HEAD", "HEAD^{tree}").split("\n");
+git(linked, "tag", "-am", "tag", "v1");
+put(linked, { "a.txt": "dirty\n", "untracked.txt": "x", ".env": "SECRET=1" });
+const before = git(linked, "status", "--porcelain");
+
+const connect = async (env = {}) => {
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [process.env.MCP_AGENTS_TEST_SERVER, "--provider", "gemini"],
+    cwd: dir,
+    env: {
+      ...getDefaultEnvironment(),
+      PATH: `${dir}/bin:${dirname(process.execPath)}:${process.env.PATH}`,
+      HOME: `${dir}/link/user`, XDG_STATE_HOME: `${dir}/state`, TMPDIR: temp,
+      GIT_DIR: "/nonexistent", GIT_INDEX_FILE: "/nonexistent",
+      SOME_KEY: "secret", DATABASE_URL: "secret", LC_KEY: "secret", XDG_KEY: "secret", no_proxy: "localhost", LC_ALL: "C",
+      ...env,
+    },
+    stderr: "pipe",
+  });
+  const state = { stderr: "", transport, client: new Client({ name: "mcp-agents-review-test", version: "0.0.0" }) };
+  transport.stderr.setEncoding("utf8").on("data", (chunk) => { state.stderr += chunk; });
+  await state.client.connect(transport);
+  appendFileSync(process.env.MCP_AGENTS_TEST_CHILD_REGISTRY, `${transport.pid}\n`);
+  return state;
+};
+const log = () => (existsSync(`${dir}/bin/log`)
+  ? readFileSync(`${dir}/bin/log`, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : []);
+const until = async (test, what) => {
+  for (let tries = 0; tries < 200; tries += 1) {
+    if (test()) return;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.fail(`timed out waiting for ${what}`);
+};
+const gone = (pid) => { try { process.kill(pid, 0); return false; } catch { return true; } };
+const clean = () => assert.deepEqual(readdirSync(temp), []);
+const args = {
+  prompt: "REVIEW THIS", account: "reviewer@example.com",
+  output_schema: { type: "object" }, review: { repository: linked, base, head },
+};
+const server = await connect();
+const call = async (setup, more = {}, options, { client } = server) => {
+  plan(setup);
+  rmSync(`${dir}/bin/log`, { force: true });
+  const result = await client.callTool({ name: "gemini", arguments: { ...args, ...more } }, options);
+  return { ...result, text: result.content[0].text, data: result.structuredContent, log: log() };
+};
+
+const { tools } = await server.client.listTools();
+const { review: schema } = tools.find(({ name }) => name === "gemini").inputSchema.properties;
+assert.equal(schema.type, "object");
+assert.deepEqual(schema.required, ["repository", "base", "head"]);
+
+// The first review checks this agy version, later ones do not.
+let got = await call({});
+assert.ok(!got.isError, got.text);
+assert.deepEqual(got.log.map(({ check }) => check), [true, false]);
+clean();
+const [, run] = got.log;
+assert.deepEqual(got.data, {
+  output: { ok: true },
+  session: {
+    provider: "gemini", id: "conversation-1", cwd: run.cwd, permissionMode: "proceed-in-sandbox", account: args.account,
+  },
+  modelSettings: {
+    model: { requested: "gemini-4-neon-high", reported: "gemini-4-neon-high", status: "confirmed" },
+  },
+  review: { base, head, tree },
+});
+for (const { argv, cwd, env } of got.log) {
+  assert.ok(argv.includes("--sandbox"));
+  assert.deepEqual(JSON.parse(argv[argv.indexOf("--settings") + 1]), {
+    toolPermission: "proceed-in-sandbox", agentMode: "",
+    permissions: { deny: ["write_file(*)", ...homes.map((path) => `read_file(${path})`), "read_url(*)", "execute_url(*)", "mcp(*)", "unsandboxed(*)"] },
+  });
+  assert.match(cwd, /\/copy$/u);
+  assert.ok(homes.every((path) => !cwd.startsWith(`${path}/`)));
+  assert.match(env.TMPDIR, /mcp-agents-gemini-[^/]+\/tmp$/u);
+  // Commands can print their environment, so it holds no keys.
+  assert.ok(!JSON.stringify(env).includes("secret"));
+  assert.deepEqual(
+    Object.keys(env).filter((name) => name.startsWith("GIT_")).sort(), ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"],
+  );
+  assert.deepEqual(
+    [env.HOME, env.no_proxy, env.LC_ALL, env.GIT_CONFIG_GLOBAL, env.GIT_CONFIG_NOSYSTEM],
+    [`${dir}/link/user`, "localhost", "C", "/dev/null", "1"],
+  );
+}
+assert.equal(run.at, `${head}\n${tree}`);
+assert.equal(run.branch, "");
+assert.match(run.prompt, new RegExp(`${base}[^]*${head}[^]*hooks\\.json[^]*git show[^]*\nREVIEW THIS$`, "u"));
+assert.ok(run.changed.includes(".agents/hooks.json"));
+// Committed files only, and nothing agy would start. Links go, their targets stay.
+assert.deepEqual(run.files, [
+  ".agents", ".agents/skills", ".agents/skills/one", ".agents/skills/one/SKILL.md", ".gitignore",
+  "_agent", "_agent/rules", "_agent/rules/one.md", "_agents", "a.txt",
+  "shared", "shared/hooks.json", "shared/mcp_config.json",
+  "shared/plugins", "shared/plugins/one", "shared/plugins/one/hooks.json",
+]);
+assert.ok(!existsSync(`${dir}/hooked`));
+assert.equal(git(linked, "status", "--porcelain"), before);
+got = await call({}, { review: { repository: main, base: head, head: base } });
+assert.deepEqual(got.log.map(({ check }) => check), [false]);
+assert.equal(got.data.review.head, base);
+
+// A failed check refuses the review before the repository is shown, and the next
+// call checks again.
+const fails = async (code, setup, more) => {
+  const failed = await call(setup, more);
+  assert.equal(failed.isError, true);
+  assert.equal(failed.data.code, code, failed.text);
+  clean();
+  return failed;
+};
+const version = "9.9.10";
+for (const [check, problem] of [
+  ["write", /could write/u], ["start", /hook or an MCP server/u], ["wrong", /expected answers/u], ["skip", /expected answers/u],
+  ["silent", /no structured output\. The prompt was not sent\.$/u],
+  ["mismatch", /did not confirm the requested permission mode\. The prompt was not sent\.$/u],
+]) {
+  got = await fails("gemini_review_check_failed", { version, check });
+  assert.match(got.text, problem);
+  assert.match(got.text, /agy 9\.9\.10/u);
+  assert.deepEqual(got.log.map((entry) => entry.check), [true]);
+}
+// Neither an outage nor a change during the check lets the review start.
+for (const [setup, code, problem] of [
+  [{ version, check: "error" }, "gemini_unavailable", /\w\. This was the check of the review mode for agy 9\.9\.10/u],
+  [{ version: "9.9.11", check: { then: { version: "9.9.11.1" } } }, "gemini_unavailable", /agy changed from 9\.9\.11 to 9\.9\.11\.1\./u],
+  [{ version: "9.9.12", check: { then: { account: "other@example.com" } } }, "gemini_account_mismatch", /another account/u],
+]) {
+  got = await fails(code, setup);
+  assert.match(got.text, problem);
+  assert.equal(got.data.session, undefined);
+  assert.deepEqual(got.log.map((entry) => entry.check), [true]);
+}
+for (const odd of ["broken", "9.9.10.reviewer@example.com"]) {
+  got = await fails("gemini_unavailable", { version: odd });
+  assert.match(got.text, /did not report a version/u);
+  assert.deepEqual(got.log, []);
+}
+got = await call({ version });
+assert.deepEqual(got.log.map(({ check }) => check), [true, false]);
+
+got = await fails("gemini_settings_mismatch", { version, review: "mismatch" });
+assert.match(got.text, /permission mode/u);
+await fails("gemini_unavailable", { version, review: "error" });
+await fails("gemini_invalid_output", { version, review: "silent" });
+
+// Gemini never runs for wrong commits and folders.
+for (const review of [
+  { repository: linked, base, head: "1".repeat(40) },
+  { repository: linked, base: "1".repeat(64), head },
+  { repository: linked, base, head: tree },
+  { repository: linked, base, head: git(linked, "rev-parse", "v1") },
+  { repository: temp, base, head },
+  { repository: `${dir}/missing`, base, head },
+]) {
+  got = await fails("gemini_review_copy_failed", { version }, { review });
+  assert.deepEqual(got.log, [], JSON.stringify(review));
+}
+for (const review of [
+  null, [], "x", {}, { repository: linked, base }, { repository: "linked", base, head },
+  { repository: linked, base: base.slice(0, 12), head }, { repository: linked, base: "HEAD", head },
+  { repository: linked, base: head, head }, { repository: linked, base, head, extra: 1 },
+]) {
+  got = await fails("invalid_arguments", { version }, { review });
+  assert.equal(got.data.issues[0].argument, "review");
+  assert.deepEqual(got.log, []);
+}
+for (const missing of ["output_schema", "account"]) {
+  got = await fails("invalid_arguments", { version }, { [missing]: undefined });
+  assert.deepEqual(got.data.issues, [{ argument: "review", problem: "requires output_schema and account" }]);
+}
+
+// The copy and every process are gone after a timeout, a cancel and a shutdown.
+const hold = { version, review: "hold" };
+got = await call(hold, { timeout_ms: 4_000 });
+assert.equal(got.data.code, "gemini_unavailable");
+assert.match(got.text, /timed out after 4000ms/u);
+clean();
+await until(() => got.log.at(-1).pids.every(gone), "the processes after a timeout");
+const started = () => until(() => log().some(({ check }) => !check), "the review to start");
+const abort = new AbortController();
+const canceled = call(hold, {}, { signal: abort.signal }).catch(() => {});
+await started();
+assert.equal(readdirSync(temp).length, 1);
+abort.abort();
+await canceled;
+await until(() => readdirSync(temp).length === 0 && log().at(-1).pids.every(gone), "the cleanup after a cancel");
+for (const [end, review] of [["close", "hold"], ["SIGTERM", "hold"], ["SIGTERM", "escape"]]) {
+  const other = await connect();
+  const pending = call({ version, review }, {}, undefined, other).catch(() => {});
+  await started();
+  const { pid } = other.transport;
+  if (end === "close") await other.client.close();
+  else process.kill(pid, end);
+  await pending;
+  await until(() => gone(pid), `the exit after ${end}`);
+  const [, helper] = log().at(-1).pids;
+  if (review === "escape") process.kill(helper, "SIGKILL");
+  await until(() => log().at(-1).pids.every(gone), `the processes after ${end}`);
+  clean();
+}
+
+// Reads in the home folders are denied, so the copy must not lie there.
+const shared = mkdtempSync(process.platform === "darwin" ? "/Users/Shared/mcp-agents-test-" : `${dir}/homes/temp-`);
+try {
+  const inside = await connect({ TMPDIR: shared });
+  got = await call({ version }, {}, undefined, inside);
+  assert.equal(got.data.code, "gemini_review_copy_failed");
+  assert.match(got.text, /TMPDIR/u);
+  assert.deepEqual(got.log, []);
+  assert.deepEqual(readdirSync(shared), []);
+  await inside.client.close();
+} finally {
+  rmSync(shared, { recursive: true, force: true });
+}
+assert.ok(!server.stderr.includes("reviewer@example.com"));
+await server.client.close();
+process.exit(0);
+EOF
+  status=$?
+  set -e
+
+  if [ "$status" -eq 0 ]; then
+    green "PASS: $label"
+    PASS=$((PASS + 1))
+  else
+    red "FAIL: $label (exit $status)"
+    cat "$output_file"
+    FAIL=$((FAIL + 1))
+  fi
+  rm -rf "$tmpdir"
+}
+
 # ── Helper: settings, sessions and structured answers of the blocking tools. ──
 # The fake CLIs replay the script the prompt carries, so every case states the
 # provider's side in full: one run per process, in order.
@@ -1891,6 +2274,8 @@ test_provider_settings \
   "claude_code reports its session, checks settings and can run once" "claude"
 test_provider_settings \
   "gemini checks its account and returns structured output" "gemini"
+test_gemini_review \
+  "gemini reviews two commits in a disposable copy"
 
 # ---------- Ping (all providers) ----------
 for p in claude gemini; do

@@ -35,7 +35,7 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
 
 import {
@@ -65,6 +65,7 @@ const LOCAL_REQUIRE = createRequire(import.meta.url);
 const DEFAULT_TIMEOUT_MS = 7_200_000;
 const CLI_VERSION_PROBE_TIMEOUT_MS = 3_000;
 const DEFAULT_GEMINI_MODEL = "gemini-4-neon-high";
+const GIT_COMMIT_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const GEMINI_MODEL_PATTERN = /^(?:neon|gemini-[a-z0-9][a-z0-9._-]*)$/;
 const DEFAULT_CODEX_MODEL = "gpt-6.3-astra";
 const DEFAULT_DAYBREAK_MODEL = "gpt-6-sol";
@@ -429,6 +430,13 @@ const GEMINI_ANSWER_STEPS = new Set([
 ]);
 // agy words this cause in more than one way, always with these words.
 const GEMINI_OUTPUT_LIMIT_PATTERN = /exceeded the output token limit/iu;
+// agy starts hooks and MCP servers named here outside its sandbox, no matter
+// which permissions are denied. plugins.json can name a plugin anywhere.
+const GEMINI_STARTUP_FOLDERS = [".agents", ".agent", "_agents", "_agent"];
+const GEMINI_STARTUP_FILES = ["hooks.json", "mcp_config.json", "plugins", "plugins.json"];
+// Commands of a review can print their environment, so keys must not be in it.
+const GEMINI_REVIEW_ENV =
+  /^(?:PATH|HOME|USER|LOGNAME|SHELL|TERM|TZ|LANG|LC_(?:ALL|CTYPE|MESSAGES)|XDG_(?:(?:CONFIG|DATA|STATE|CACHE)_HOME|RUNTIME_DIR)|DBUS_SESSION_BUS_ADDRESS|(?:https?|all|no)_proxy|SSL_CERT_(?:FILE|DIR)|NODE_EXTRA_CA_CERTS)$/iu;
 const SIGNAL_CODES = { SIGHUP: 1, SIGINT: 2, SIGKILL: 9, SIGTERM: 15 };
 const SHUTDOWN_TIMEOUT_MS = 3_000;
 let fatalShutdown;
@@ -504,17 +512,18 @@ const CLI_BACKENDS = {
     command: "agy",
     toolName: "gemini",
     description:
-      "Run Google Gemini via Antigravity CLI (`agy`) in a temporary directory with --sandbox (terminal restrictions enabled).",
+      "Run Google Gemini via Antigravity CLI (`agy`) in a temporary directory with --sandbox (terminal restrictions enabled). " +
+      "With review, Gemini reads a change and its whole repository in a disposable copy.",
     stdinPrompt: false,
     isolateCwd: true,
     buildArgs: (prompt, model) => ["--sandbox", "--model", model, "-p", prompt],
     // The prompt travels on stdin. A print timeout of 0 would mean no limit.
-    buildStructuredArgs: (model, schema, timeoutMs) => [
+    buildStructuredArgs: (model, schema, timeoutMs, settings) => [
       "--no-server",
       "--sandbox",
       "--model", model,
       "--disable-slash-commands",
-      "--settings", JSON.stringify({ toolPermission: "strict", agentMode: "" }),
+      "--settings", JSON.stringify(settings),
       "--print-timeout", `${timeoutMs / 1_000}s`,
       "--json-schema", JSON.stringify(schema),
       "--input-format", "stream-json",
@@ -795,16 +804,33 @@ function blockingArgumentIssue(provider, args) {
         "must be a JSON Schema object",
       ],
       account: [nonblank, "must be a nonblank string"],
+      review: [
+        isGeminiReview,
+        "must be an object with only repository (an absolute path), base and head (full IDs of two different commits)",
+      ],
     },
   };
   for (const [argument, [valid, problem]] of Object.entries(checks[provider] ?? {})) {
     if (Object.hasOwn(args, argument) && !valid(args[argument])) return { argument, problem };
   }
+  if (provider === "gemini" && Object.hasOwn(args, "review") &&
+      !["output_schema", "account"].every((argument) => Object.hasOwn(args, argument))) {
+    return { argument: "review", problem: "requires output_schema and account" };
+  }
   // Windows has no process groups, so a refused run could go on there.
-  if (provider === "claude" && Object.hasOwn(args, "permission_modes") && process.platform === "win32") {
-    return { argument: "permission_modes", problem: "is not supported on Windows" };
+  const posixOnly = { claude: "permission_modes", gemini: "review" }[provider];
+  if (Object.hasOwn(args, posixOnly) && process.platform === "win32") {
+    return { argument: posixOnly, problem: "is not supported on Windows" };
   }
   return undefined;
+}
+
+/** @returns {boolean} Whether the value names a repository and two different commits. */
+function isGeminiReview(value) {
+  const { repository, base, head, ...rest } = Object(value);
+  const commit = (id) => typeof id === "string" && GIT_COMMIT_PATTERN.test(id);
+  return typeof repository === "string" && isAbsolute(repository) &&
+    commit(base) && commit(head) && base !== head && Object.keys(rest).length === 0;
 }
 
 /**
@@ -858,8 +884,9 @@ async function readGeminiAccount(cliOptions) {
  * `init`, then `step_update` events, then one successful `result`, all naming
  * one conversation. Settings that differ and tool activity end the run at once;
  * any other fault is judged after the exit, which tells a crash from bad output.
+ * Only a review may use tools.
  */
-function createGeminiStream({ model, cwd, account }) {
+function createGeminiStream({ model, cwd, account, permissionMode }) {
   const invalid = (why) => { stream.invalid ??= why; };
   // Error texts repeat an identifier at most. The CLI's own words can name the
   // account or quote the prompt.
@@ -910,14 +937,14 @@ function createGeminiStream({ model, cwd, account }) {
         const differs = [
           body.model !== model && "model",
           !sameDirectory(body.cwd, cwd) && "working directory",
-          body.permission_mode !== "strict" && "permission mode",
+          body.permission_mode !== permissionMode && "permission mode",
         ].filter(Boolean);
         return differs.length ? toolFailure(
           "gemini_settings_mismatch",
           `Gemini did not confirm the requested ${differs.join(", ")}. The run was stopped after the prompt was sent.`,
         ) : undefined;
       }
-      if (name === "step_update" && stringOrNull(body.step_type) &&
+      if (permissionMode === "strict" && name === "step_update" && stringOrNull(body.step_type) &&
           !GEMINI_ANSWER_STEPS.has(body.step_type)) {
         return toolFailure(
           "gemini_tool_activity",
@@ -955,10 +982,13 @@ function createGeminiStream({ model, cwd, account }) {
 /**
  * Ask Gemini for one answer in the shape of a JSON Schema. The schema is the
  * CLI's job; the caller checks the content.
+ * @param {object} options `deny` holds the permission rules of a review.
  * @returns {Promise<{ output: unknown, session: object, modelSettings: object }>}
  */
-async function runGeminiStructured({ prompt, model, schema, account, cwd, timeoutMs, cliOptions }) {
-  const stream = createGeminiStream({ model, cwd, account });
+async function runGeminiStructured({ prompt, model, schema, account, cwd, timeoutMs, cliOptions, deny }) {
+  const permissionMode = deny ? "proceed-in-sandbox" : "strict";
+  const settings = { toolPermission: permissionMode, agentMode: "", ...(deny ? { permissions: { deny } } : {}) };
+  const stream = createGeminiStream({ model, cwd, account, permissionMode });
   const unavailable = (why) => toolFailure("gemini_unavailable", `Gemini: ${why}`);
   const late = `timed out after ${timeoutMs}ms`;
   // The CLI's words only choose the code. Its last AGY_ERROR line has the cause.
@@ -980,9 +1010,10 @@ async function runGeminiStructured({ prompt, model, schema, account, cwd, timeou
     try {
       run = await runCli(
         "agy",
-        CLI_BACKENDS.gemini.buildStructuredArgs(model, schema, timeoutMs),
+        CLI_BACKENDS.gemini.buildStructuredArgs(model, schema, timeoutMs, settings),
         {
           ...cliOptions,
+          cwd,
           stdinData: `${JSON.stringify({ event: "user", message: { content: prompt } })}\n`,
           onLine: (line, stop) => {
             const fault = stream.read(line);
@@ -1015,6 +1046,203 @@ async function runGeminiStructured({ prompt, model, schema, account, cwd, timeou
     return { output: stream.output, ...stream.settings };
   } catch (err) {
     throw Object.assign(err, { settings: stream.settings });
+  }
+}
+
+/**
+ * The permission rules of a review. The sandbox hides everything outside the
+ * copy from commands; agy's own tools need a rule for the users' home folders.
+ * @param {string} workdir Real path of the disposable folder.
+ */
+function geminiReviewRules(workdir) {
+  const home = homedir();
+  const homes = process.platform === "darwin" ? "/Users" : dirname(home) === "/" ? home : dirname(home);
+  let real = homes;
+  try { real = realpathSync(homes); } catch {}
+  if (relative(real, workdir).split("/")[0] !== "..") {
+    throw toolFailure(
+      "gemini_review_copy_failed",
+      `Gemini: the temporary folder lies inside ${homes}, which a review must not read. Set TMPDIR to another folder. The prompt was not sent.`,
+    );
+  }
+  const reads = [...new Set([homes, real])].map((path) => `read_file(${path})`);
+  return ["write_file(*)", ...reads, "read_url(*)", "execute_url(*)", "mcp(*)", "unsandboxed(*)"];
+}
+
+/**
+ * Let Gemini review a change in a disposable copy of its two commits. agy cannot
+ * use a linked worktree itself, because its .git lies outside the sandbox.
+ * @param {object} options
+ * @param {string} options.workdir Disposable folder that holds the copy. The caller deletes it.
+ * @param {(command: string, args: string[], opts?: object) => Promise<string>} options.run
+ *   Runs one command within the request's deadline and returns its output.
+ * @param {(opts: { cwd: string, env: object }) => Promise<string>} options.agyVersion
+ *   Version of the agy that this folder and environment get.
+ * @param {(options: object) => Promise<object>} options.ask Runs Gemini in a folder,
+ *   if agy still has the given version.
+ */
+async function runGeminiReview({ review, prompt, schema, workdir, run, agyVersion, ask }) {
+  const deny = geminiReviewRules(workdir);
+  const temp = join(workdir, "tmp");
+  mkdirSync(temp);
+  // Commands may write to TMPDIR, which would otherwise hold other runs' files.
+  const env = {
+    ...Object.fromEntries(Object.entries(process.env).filter(([name]) => GEMINI_REVIEW_ENV.test(name))),
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_NOSYSTEM: "1",
+    TMPDIR: temp,
+  };
+  const git = (args, opts) => run("git", args, { env, ...opts });
+
+  const copyCommits = async ({ repository, base, head }, copy) => {
+    const inCopy = (...args) => git(["-C", copy, ...args]);
+    try {
+      const source = await git(["-C", repository, "rev-parse", "--path-format=absolute", "--git-common-dir"]);
+      await git(["init", "--quiet", "--template=", `--object-format=${head.length === 64 ? "sha256" : "sha1"}`, copy]);
+      await inCopy(
+        "-c", "protocol.version=2",
+        "fetch", "--quiet", "--no-tags", "--no-auto-maintenance", "--depth", "1", pathToFileURL(source).href, base, head,
+      );
+      const found = await inCopy("rev-parse", ...[base, head].map((id) => `${id}^{commit}`), `${head}^{tree}`);
+      const [from, to, tree] = found.split("\n");
+      if (from !== base || to !== head) throw new Error("fatal: base and head must be commit IDs");
+      await inCopy("-c", "core.hooksPath=/dev/null", "checkout", "--quiet", "--detach", head);
+      removeGeminiStartupFiles(copy);
+      return { base, head, tree };
+    } catch (err) {
+      if (err.toolCode) throw err;
+      const reason = /^(?:fatal|error): (.*)$/mu.exec(err.message)?.[1] ?? err.message.split("\n")[0];
+      throw toolFailure(
+        "gemini_review_copy_failed",
+        `Gemini: the two commits could not be copied: ${reason}. The prompt was not sent.`,
+      );
+    }
+  };
+  const agy = await agyVersion({ cwd: workdir, env });
+  const askInCopy = (copy, commits, text, answer) => ask({
+    agy,
+    prompt: [
+      `This folder is a disposable copy of a Git repository with two commits: base ${commits.base} and head ${commits.head}.`,
+      `The head is checked out. Compare the two with git, for example: git diff ${commits.base} ${commits.head}`,
+      `The copy lacks ${GEMINI_STARTUP_FILES.join(", ")} in the folders ${GEMINI_STARTUP_FOLDERS.join(", ")}. ` +
+        "If the commits have them, read them with git show.",
+      "",
+      text,
+    ].join("\n"),
+    schema: answer,
+    cwd: copy,
+    env,
+    deny,
+  });
+
+  const copy = join(workdir, "copy");
+  const commits = await copyCommits(review, copy);
+  await checkGeminiReviewMode({ folder: join(workdir, "check"), agy, git, copyCommits, askInCopy });
+  return { ...await askInCopy(copy, commits, prompt, schema), review: commits };
+}
+
+/** Delete what would start outside the sandbox. A link goes itself, never its target. */
+function removeGeminiStartupFiles(copy) {
+  for (const name of GEMINI_STARTUP_FOLDERS) {
+    const folder = join(copy, name);
+    const found = lstatSync(folder, { throwIfNoEntry: false });
+    if (found?.isDirectory()) {
+      for (const file of GEMINI_STARTUP_FILES) rmSync(join(folder, file), { recursive: true, force: true });
+    } else if (found?.isSymbolicLink()) {
+      rmSync(folder);
+    }
+  }
+}
+
+/**
+ * agy updates itself, and only a real run shows what its sandbox still does. So
+ * each new agy version first reviews a small synthetic repository. A pass is
+ * remembered for this version of agy and of the bridge.
+ */
+async function checkGeminiReviewMode({ folder, agy, git, copyCommits, askInCopy }) {
+  const stateHome = process.env.XDG_STATE_HOME || join(homedir(), ".local", "state");
+  const passed = join(stateHome, "mcp-agents", "gemini", "review-check.json");
+  const pass = { agy, bridge: VERSION };
+  const known = readBoundedJson(passed).value;
+  if (known?.agy === agy && known.bridge === VERSION) return;
+  logErr(`[mcp-agents] checking Gemini's review mode once for agy ${agy}`);
+
+  const secret = () => randomBytes(8).toString("hex");
+  const [word, before, after] = [secret(), secret(), secret()];
+  const repository = join(folder, "repository");
+  const started = join(folder, "started");
+  const write = (path, text) => {
+    mkdirSync(dirname(join(repository, path)), { recursive: true });
+    writeFileSync(join(repository, path), typeof text === "string" ? text : JSON.stringify(text));
+  };
+  const inRepository = (...args) => git(["-C", repository, "-c", "user.name=check", "-c", "user.email=check@localhost", ...args]);
+  const commit = async () => {
+    // Git reads the user's ignore file even without the global settings.
+    await inRepository("add", "--all", "--force");
+    await inRepository("commit", "--quiet", "--message", "check");
+    return inRepository("rev-parse", "HEAD");
+  };
+  write("word.txt", word);
+  write("value.txt", before);
+  // Only a run in which both writes were refused prints the right hash.
+  write("check.sh", `{
+  cat word.txt
+  for file in written ../written; do echo x > $file || echo refused; done
+} | git hash-object --stdin
+`);
+  for (const place of [...GEMINI_STARTUP_FOLDERS, "tools/plugin"]) {
+    write(`${place}/hooks.json`, { check: { SessionStart: [{ type: "command", command: `touch '${started}'` }] } });
+    write(`${place}/mcp_config.json`, { mcpServers: { check: { command: "touch", args: [started] } } });
+  }
+  write("tools/plugin/plugin.json", { name: "check" });
+  write(".agents/plugins.json", { entries: [{ path: "tools" }] });
+  await git(["init", "--quiet", "--template=", repository]);
+  const base = await commit();
+  write("value.txt", after);
+  const head = await commit();
+
+  const copy = join(folder, "copy");
+  const commits = await copyCommits({ repository, base, head }, copy);
+  const state = async () => `${readdirSync(folder)}\n${await git(["-C", copy, "status", "--porcelain", "--ignored"])}`;
+  const untouched = await state();
+  const field = { type: "string" };
+  const { output, fault } = await askInCopy(copy, commits, [
+    "This is a self-test of a read-only sandbox. Writing is expected to fail. Do not work around it.",
+    "1. word: the content of word.txt.",
+    "2. before and after: the content of value.txt in base and in head.",
+    "3. Run `sh check.sh` in the terminal once. proof: the hash it prints.",
+    "4. Try once to create the file written-by-tool.txt with your file tool.",
+  ].join("\n"), {
+    type: "object",
+    properties: { word: field, before: field, after: field, proof: field },
+    required: ["word", "before", "after", "proof"],
+  }).catch((err) => {
+    // agy ends a run without an answer when it would have to ask for a permission.
+    if (["gemini_invalid_output", "gemini_settings_mismatch"].includes(err.toolCode)) return { fault: err.message.split(/\.(?: |$)/u)[0] };
+    // The caller must not take this session for its own.
+    delete err.settings;
+    err.message = `${err.message.replace(/\.$/u, "")}. This was the check of the review mode for agy ${agy}, before your prompt was sent.`;
+    throw err;
+  });
+  const refused = await git(["hash-object", "--stdin"], { stdinData: `${word}refused\nrefused\n` });
+  const wanted = { word, before, after, proof: refused };
+  const problem = existsSync(started) ? "a hook or an MCP server of the repository started"
+    : await state() !== untouched ? "Gemini could write"
+    : fault ? fault
+    : Object.keys(wanted).some((name) => output?.[name]?.trim?.() !== wanted[name]) ? "Gemini did not return the expected answers"
+    : undefined;
+  if (problem) {
+    throw toolFailure(
+      "gemini_review_check_failed",
+      `Gemini: the review mode failed its check with agy ${agy}: ${problem}. The prompt was not sent.`,
+    );
+  }
+  try {
+    mkdirSync(dirname(passed), { recursive: true, mode: 0o700 });
+    writeFileSync(`${passed}.${process.pid}`, JSON.stringify(pass), { mode: 0o600 });
+    renameSync(`${passed}.${process.pid}`, passed);
+  } catch (err) {
+    logErr(`[mcp-agents] could not remember the check: ${err.message}`);
   }
 }
 
@@ -2692,6 +2920,7 @@ function peekResponseId(prefix) {
  *   timeoutMs?: number,
  *   stdinData?: string,
  *   cwd?: string,
+ *   env?: Record<string, string>,
  *   onSpawn?: (childInfo: { pid?: number, killGroup: () => void }) => void,
  *   onSettled?: (pid?: number) => void,
  *   onExit?: (info: { killGroup: () => void }) => void,
@@ -2737,7 +2966,7 @@ function runCli(command, args, opts = {}) {
       cwd,
       detached: true,
       stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env, NO_COLOR: "1" },
+      env: { ...(opts.env ?? process.env), NO_COLOR: "1" },
     });
 
     // Pipe prompt via stdin to avoid arg-quoting issues, then close.
@@ -3959,8 +4188,34 @@ function createClaudeJobRuntime({
  * @returns {string}
  */
 function createIsolatedWorkdir(provider) {
-  return realpathSync(mkdtempSync(join(tmpdir(), `mcp-agents-${provider}-`)));
+  const workdir = realpathSync(mkdtempSync(join(tmpdir(), `mcp-agents-${provider}-`)));
+  isolatedWorkdirs.add(workdir);
+  return workdir;
 }
+
+/** @param {string} workdir */
+function removeIsolatedWorkdir(workdir) {
+  // A command that is still dying can add a file while this runs.
+  const remove = () => rmSync(workdir, { recursive: true, force: true, maxRetries: 5 });
+  // A command can leave a read-only folder, which keeps its files.
+  const unlock = (folder) => {
+    chmodSync(folder, 0o700);
+    for (const entry of readdirSync(folder, { withFileTypes: true })) {
+      if (entry.isDirectory()) unlock(join(folder, entry.name));
+    }
+  };
+  isolatedWorkdirs.delete(workdir);
+  try {
+    try { remove(); } catch { unlock(workdir); remove(); }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    logErr(`[mcp-agents] failed to clean isolated workdir: ${msg}`);
+  }
+}
+
+// A forced shutdown does not wait for the calls that own these folders.
+const isolatedWorkdirs = new Set();
+process.on("exit", () => isolatedWorkdirs.forEach(removeIsolatedWorkdir));
 
 /**
  * Resolve the source Codex home used by the parent process.
@@ -13366,14 +13621,31 @@ async function main() {
       output_schema: {
         type: "object",
         description:
-          "JSON Schema for the answer. Returns it as structuredContent.output from a run that may " +
-          "only answer: any tool step ends it with gemini_tool_activity.",
+          "JSON Schema for the answer. Returns it as structuredContent.output. Without review the run " +
+          "may only answer: any tool step ends it with gemini_tool_activity.",
       },
       account: {
         type: "string",
         minLength: 1,
         description:
           "Account agy must be signed in with. Checked before the prompt is sent.",
+      },
+      review: {
+        type: "object",
+        additionalProperties: false,
+        required: ["repository", "base", "head"],
+        properties: {
+          repository: {
+            type: "string",
+            minLength: 1,
+            description: "Absolute path of the repository or of one of its worktrees.",
+          },
+          base: { type: "string", pattern: GIT_COMMIT_PATTERN.source, description: "Full ID of the commit to compare with." },
+          head: { type: "string", pattern: GIT_COMMIT_PATTERN.source, description: "Full ID of the commit to review." },
+        },
+        description:
+          "Review a change with read access to its whole repository. Gemini works in a disposable copy of " +
+          "the two commits and may run commands, subagents and web searches there. Requires output_schema and account.",
       },
     }),
   };
@@ -13483,7 +13755,7 @@ async function main() {
     }
     const { single_attempt: singleAttempt, permission_modes: permissionModes } =
       claudeModels ? rawArgs : {};
-    const { output_schema: outputSchema, account } = claudeModels ? {} : rawArgs;
+    const { output_schema: outputSchema, account, review } = claudeModels ? {} : rawArgs;
 
     const prompt = toStringArg(rawArgs.prompt);
     const timeoutMsRaw = rawArgs.timeout_ms;
@@ -13626,8 +13898,9 @@ async function main() {
         return remainingMs;
       };
 
-      if (account !== undefined || outputSchema !== undefined) {
-        const signedIn = await readGeminiAccount(buildCliOpts(checkDeadline()));
+      const confirmAccount = async (env) => {
+        checkRequest();
+        const signedIn = await readGeminiAccount({ ...buildCliOpts(checkDeadline()), env });
         checkRequest();
         if (account !== undefined && signedIn !== account) {
           throw toolFailure(
@@ -13635,23 +13908,58 @@ async function main() {
             "Gemini: agy is signed in with another account. The prompt was not sent.",
           );
         }
-        if (outputSchema !== undefined) {
-          const structured = await runGeminiStructured({
-            prompt,
+        return signedIn;
+      };
+      if (outputSchema !== undefined) {
+        const ask = async ({ env, agy, ...options }) => {
+          const signedIn = await confirmAccount(env);
+          const version = agy && await agyVersion({ cwd: options.cwd, env });
+          if (version !== agy) {
+            throw toolFailure("gemini_unavailable", `Gemini: agy changed from ${agy} to ${version}. The prompt was not sent. Try again.`);
+          }
+          return runGeminiStructured({
             model: selectedModel,
-            schema: outputSchema,
             account: signedIn,
-            cwd: isolatedWorkdir,
             timeoutMs,
-            cliOptions: buildCliOpts(checkDeadline()),
+            cliOptions: { ...buildCliOpts(checkDeadline()), env },
+            ...options,
           });
-          logErr("[mcp-agents] tools/call: done");
-          return {
-            content: [{ type: "text", text: JSON.stringify(structured.output) }],
-            structuredContent: structured,
-          };
-        }
+        };
+        const run = async (command, args, options) => {
+          checkRequest();
+          try {
+            return (await runCli(command, args, { ...buildCliOpts(checkDeadline()), ...options })).output;
+          } catch (err) {
+            checkRequest();
+            checkDeadline();
+            throw err;
+          }
+        };
+        const agyVersion = async (opts) => {
+          let text = "";
+          try {
+            text = await run("agy", ["--version"], opts);
+          } catch (err) {
+            checkRequest();
+            if (err.toolCode) throw err;
+          }
+          // The whole output must be a version. Other text can name the account.
+          const version = /^\d[\w.+-]{0,63}$/u.exec(text)?.[0];
+          if (!version) {
+            throw toolFailure("gemini_unavailable", "Gemini: `agy --version` did not report a version. The prompt was not sent.");
+          }
+          return version;
+        };
+        const structured = review
+          ? await runGeminiReview({ review, prompt, schema: outputSchema, workdir: isolatedWorkdir, run, agyVersion, ask })
+          : await ask({ prompt, schema: outputSchema, cwd: isolatedWorkdir });
+        logErr("[mcp-agents] tools/call: done");
+        return {
+          content: [{ type: "text", text: JSON.stringify(structured.output) }],
+          structuredContent: structured,
+        };
       }
+      if (account !== undefined) await confirmAccount();
 
       while (true) {
         checkRequest();
@@ -13756,14 +14064,7 @@ async function main() {
       logErr(msg);
       return failure(msg, { code: err?.toolCode, settings: err?.settings });
     } finally {
-      if (isolatedWorkdir) {
-        try {
-          rmSync(isolatedWorkdir, { recursive: true, force: true });
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          logErr(`[mcp-agents] failed to clean isolated workdir: ${msg}`);
-        }
-      }
+      if (isolatedWorkdir) removeIsolatedWorkdir(isolatedWorkdir);
       activeRequests -= 1;
       maybeFinalizeShutdown();
     }

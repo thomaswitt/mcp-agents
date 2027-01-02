@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.60.0] - 2027-01-02
+
+### Added
+
+- `gemini` takes an optional `review` with a repository and two commits. Gemini
+  then reads the change and its whole repository in a disposable copy, runs
+  commands and subagents there and cannot edit it. It requires `output_schema`
+  and `account` and returns the base, head and tree as
+  `structuredContent.review`. Calls without `review` work as before.
+- A review passes only basic environment variables to `agy`, so its commands
+  cannot read API keys set for the bridge.
+- The first review with a new version of `agy` or of the bridge starts with a
+  live check of the sandbox. A failed check returns `gemini_review_check_failed`,
+  and the prompt is not sent.
+
+### Fixed
+
+- The temporary folder of a `gemini` call stayed behind after a forced shutdown
+  or when a command had left a read-only folder in it.
+
 ## [0.59.1] - 2027-01-02
 
 ### Fixed

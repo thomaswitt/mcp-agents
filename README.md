@@ -1606,7 +1606,8 @@ shutdown, output limits, and the original deadline take precedence over retry.
 
 The `gemini` tool runs a single blocking prompt through Google's Antigravity
 CLI (`agy`). Each call runs with `--sandbox` in a fresh temporary directory
-that the bridge removes afterwards. Include any relevant code in the prompt.
+that the bridge removes afterwards. Include any relevant code in the prompt or
+pass [`review`](#review-a-change).
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
@@ -1615,6 +1616,7 @@ that the bridge removes afterwards. Include any relevant code in the prompt.
 | `timeout_ms` | `integer` | no | Timeout in milliseconds, default 7,200,000 (two hours) |
 | `output_schema` | `object` | no | JSON Schema for the answer; see [structured output](#structured-output) |
 | `account` | `string` | no | Account `agy` must be signed in with |
+| `review` | `object` | no | `{ repository, base, head }`: [review a change](#review-a-change) with read access to its repository |
 
 The default is `gemini-4-neon-high`. To change it for a server, use
 `mcp-agents --provider gemini --model gemini-4-neon-low`. The per-call
@@ -1627,7 +1629,7 @@ With `account`, the bridge first compares the exact name with the one
 #### Structured output
 
 With `output_schema`, the prompt goes to `agy` on stdin, and the run may only
-answer. The result has three parts:
+answer, unless `review` is set. The result has these parts:
 
 - `structuredContent.output` is the CLI's structured output, unchanged. The
   bridge does not check it against the schema.
@@ -1636,16 +1638,72 @@ answer. The result has three parts:
   CLI. `id` is the conversation ID.
 - `structuredContent.modelSettings.model` compares the requested model with the
   reported one, like the [Codex results](#core-calls).
+- `structuredContent.review`, only with `review`, is `{ base, head, tree }` as
+  the bridge checked them out.
 
 | Error code | Meaning |
 | --- | --- |
 | `gemini_account_mismatch` | `agy` is signed in with another account; nothing was sent |
-| `gemini_settings_mismatch` | The CLI reported another model, working directory or permission mode than `strict` |
-| `gemini_tool_activity` | The run did something other than answer |
+| `gemini_settings_mismatch` | The CLI reported another model, working directory or permission mode than `strict` (`proceed-in-sandbox` with `review`) |
+| `gemini_tool_activity` | A run without `review` did something other than answer |
 | `gemini_output_limit` | The answer exceeded the model's output token limit, and the retries of `agy` did not help. Ask for less in one answer |
 | `gemini_generation_failed` | The model failed to generate an answer, and `agy` did not name the output limit as the cause |
 | `gemini_invalid_output` | The event stream was incomplete, out of order or not strict JSON, or had no structured output |
 | `gemini_unavailable` | The CLI is missing, not signed in, timed out or ended with an error. The CLI's own message can name the account, so the bridge leaves it out; run `agy` directly to see it |
+| `gemini_review_copy_failed` | The two commits of a `review` could not be copied; your prompt was not sent |
+| `gemini_review_check_failed` | The review mode failed its check with this version of `agy`; your prompt was not sent |
+
+#### Review a change
+
+With `review`, Gemini reads a change and the whole repository around it instead
+of a pasted diff. It can run commands such as `git diff`, use subagents and
+search the web. It cannot edit the copy, and its commands have no network.
+
+```json
+{
+  "prompt": "Review this change for bugs. Read the changed files and their callers, then answer.",
+  "review": {
+    "repository": "/absolute/path/to/repository",
+    "base": "<full commit ID>",
+    "head": "<full commit ID>"
+  },
+  "output_schema": { "type": "object" },
+  "account": "<account name>",
+  "timeout_ms": 1800000
+}
+```
+
+`review` requires `output_schema` and `account`. Gemini compares the two
+commits directly, so pass the merge base as `base` to review a branch. A large
+change took 15 to 18 minutes in our tests.
+
+- **Copy.** The bridge fetches the two commits into a temporary folder, checks
+  out `head` and always deletes the folder afterwards. Ignored and uncommitted
+  files, other history, submodules and Git LFS content are not in it. The
+  temporary folder must lie outside the users' home folders.
+- **Removed files.** `agy` starts the hooks and MCP servers of a repository
+  outside its sandbox. The copy therefore lacks `hooks.json`, `mcp_config.json`,
+  `plugins` and `plugins.json` in `.agents`, `.agent`, `_agents` and `_agent`.
+  The prompt says so, and Gemini can read them with `git show`. Hooks and MCP
+  servers in your own `agy` settings still run.
+- **Limits.** Gemini's file tools cannot read the users' home folders, and its
+  commands cannot either. Commands can still write to `/tmp` and to the scratch
+  folder of `agy`. A `command(...)` allow rule in your own `agy` settings lets
+  that command run outside the sandbox.
+- **Environment.** Gemini and its commands get only basic variables: `PATH`,
+  `HOME`, the user, shell, language, XDG folders, proxy and certificate settings.
+  Other variables of the bridge, such as API keys, are not passed on. A password
+  in a proxy URL is.
+- **Check.** `agy` updates itself. The first review with a new version of `agy`
+  or of the bridge therefore starts with a live test on a synthetic repository,
+  which takes about a minute. Gemini must read and compare two commits and fail
+  to write, and planted hooks and MCP servers must not start. The pass is stored
+  in `${XDG_STATE_HOME:-$HOME/.local/state}/mcp-agents/gemini/review-check.json`.
+  If `agy` is unavailable during the check, the call returns
+  `gemini_unavailable` and the next review checks again.
+
+Clients can tell from `review` in the tool's input schema whether a bridge has
+this mode. It is not available on Windows.
 
 ### `browser`: advanced remote Chrome pass-through
 
