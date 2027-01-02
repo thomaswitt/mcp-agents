@@ -1329,7 +1329,7 @@ Options:
                                  Codex requires Codex CLI >= ${MINIMUM_CODEX_VERSION}
   --transport <stdio|http>       MCP transport [default: stdio]
   --http-port <port>             Loopback HTTP port [default: ${DEFAULT_HTTP_PORT}]
-  --http-supervisor              Enable rolling updates (Codex HTTP, POSIX only)
+  --http-supervisor              Enable rolling updates (Codex or Gemini HTTP, POSIX only)
   --http-runtime-idle-timeout <secs>
                                  Reap an inactive project runtime; 0 disables
                                  [default: ${DEFAULT_HTTP_RUNTIME_IDLE_TIMEOUT_MS / 1_000}]
@@ -1627,7 +1627,7 @@ async function createHttpMcpHost({
       return;
     }
     if (validateRequest && !validateRequest(req, res)) return;
-    // Reserve the project before reading the body. The destination still
+    // Choose the worker before reading the body. The destination still
     // applies the same size limit, auth and MCP protocol validation.
     if (forward) return forward(req, res);
     void (async () => {
@@ -2113,8 +2113,8 @@ function parseArgs() {
     }
   }
 
-  if (httpSupervisor && (command !== "serve" || transport !== "http" || provider !== "codex")) {
-    writeStderr("error: --http-supervisor requires --provider codex --transport http\n");
+  if (httpSupervisor && (command !== "serve" || transport !== "http" || !["codex", "gemini"].includes(provider))) {
+    writeStderr("error: --http-supervisor requires --provider codex or gemini with --transport http\n");
     process.exit(1);
   }
   if ((httpSupervisor || control) && process.platform === "win32") {
@@ -13404,8 +13404,9 @@ async function main() {
     }
   }
 
+  let codexOptions;
   if (providerName === "codex") {
-    const codexOptions = {
+    codexOptions = {
       codexDaybreak,
       model,
       modelReasoningEffort,
@@ -13425,22 +13426,29 @@ async function main() {
       codexPlugins: resolveCodexPlugins(codexPluginsSetting),
       forwardHeaders: transport === "http" ? forwardHeaderPatterns : [],
     };
+  }
+
+  const socketPath = httpSupervisor && process.send && process.env.MCP_AGENTS_WORKER_SOCKET;
+  if (httpSupervisor && !socketPath) {
+    const { runSupervisor } = await import("./http-supervisor.js");
+    const tokenFile = httpTokenFile ?? defaultHttpTokenFile();
+    await runSupervisor({
+      provider: providerName, port: httpPort, script: fileURLToPath(import.meta.url), version: VERSION,
+      token: ensureHttpBearerToken(tokenFile), log: logErr,
+      listen: (forward) => createHttpMcpHost({
+        port: httpPort, tokenFile, forward,
+        validateRequest: providerName === "codex" ? validateHttpProject : undefined,
+      }),
+      onFatal: (stop) => { fatalShutdown = stop; },
+    });
+    return;
+  }
+  if (providerName === "gemini" || (codexOptions && transport === "http")) {
+    delete process.env.MCP_AGENTS_WORKER_SOCKET;
+  }
+
+  if (codexOptions) {
     if (transport === "http") {
-      const socketPath = httpSupervisor && process.send && process.env.MCP_AGENTS_WORKER_SOCKET;
-      if (httpSupervisor && !socketPath) {
-        const { runSupervisor } = await import("./http-supervisor.js");
-        const tokenFile = httpTokenFile ?? defaultHttpTokenFile();
-        await runSupervisor({
-          port: httpPort, script: fileURLToPath(import.meta.url), version: VERSION,
-          token: ensureHttpBearerToken(tokenFile), log: logErr,
-          listen: (forward) => createHttpMcpHost({
-            port: httpPort, tokenFile, forward, validateRequest: validateHttpProject,
-          }),
-          onFatal: (stop) => { fatalShutdown = stop; },
-        });
-        return;
-      }
-      delete process.env.MCP_AGENTS_WORKER_SOCKET;
       await runCodexHttpServer({
         ...codexOptions,
         socketPath,
@@ -13555,12 +13563,10 @@ async function main() {
     });
   }
 
-  // Never awaited: a slow `--version` must not delay the transport or the
-  // protocol-era negotiation. Registered like a tool call so shutdown reaps it,
-  // and started only once the transport is up: a failed HTTP bind exits
-  // without draining activeChildren and would orphan a hung probe.
+  // Only a supervised Gemini worker waits for the result. Start after binding
+  // and track it like a tool call so shutdown also reaps a hung probe.
   const startCliVersionProbe = () => {
-    void probeCliVersion(backend.command, {
+    return probeCliVersion(backend.command, {
       timeoutMs: testTunableMs(
         "MCP_AGENTS_TEST_CLI_VERSION_PROBE_TIMEOUT_MS",
         CLI_VERSION_PROBE_TIMEOUT_MS,
@@ -13580,6 +13586,7 @@ async function main() {
         `[mcp-agents] provider CLI version (${backend.command}=${version}` +
           `${reason ? `, reason=${reason}` : ""})`,
       );
+      return version !== "unknown";
     });
   };
 
@@ -14080,6 +14087,7 @@ async function main() {
     httpHandle = await createHttpMcpHost({
       factory: ({ era }) => buildBlockingProviderServer(era),
       port: httpPort,
+      socketPath,
       tokenFile: httpTokenFile ?? defaultHttpTokenFile(),
       providerName,
     });
@@ -14088,7 +14096,14 @@ async function main() {
         beginShutdown(sig, 128 + SIGNAL_CODES[sig]);
       });
     }
-    startCliVersionProbe();
+    if (socketPath) {
+      process.once("disconnect", () => beginShutdown("supervisor disconnected"));
+      if (!process.connected) return beginShutdown("supervisor disconnected");
+      if (!await startCliVersionProbe()) return beginShutdown("agy version check failed", 1);
+      if (process.connected) process.send({ ready: 1, version: VERSION }, () => {});
+    } else {
+      void startCliVersionProbe();
+    }
     return;
   }
 
@@ -14115,7 +14130,7 @@ async function main() {
   logErr(
     `[mcp-agents] listening (provider: ${providerName}, awaiting protocol era)`,
   );
-  startCliVersionProbe();
+  void startCliVersionProbe();
 
   // Prevent premature exit when stdin EOF arrives before async
   // request handlers (tools/call -> execFile) register active handles.

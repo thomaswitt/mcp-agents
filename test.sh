@@ -1392,11 +1392,18 @@ test_http_daemon_case() {
   set +e
   "$TIMEOUT_CMD" 20 node --input-type=module - \
     "$scenario" "$tmpdir" >"$output_file" 2>&1 <<'EOF'
+import assert from "node:assert/strict";
 import {
   appendFileSync,
   chmodSync,
+  copyFileSync,
+  existsSync,
   lstatSync,
+  mkdirSync,
   readFileSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { request as httpRequest, createServer } from "node:http";
@@ -1406,8 +1413,25 @@ import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/cli
 const scenario = process.argv[2];
 const tmpdir = process.argv[3];
 const supervised = scenario === "supervised-body";
+const geminiRollout = scenario === "gemini-rollout" || scenario === "gemini-kill";
 const tokenFile = `${tmpdir}/bearer-token`;
 const projectRoot = process.cwd();
+if (geminiRollout) {
+  // Isolate PATH so removing the stub never falls through to a real agy.
+  symlinkSync(process.execPath, `${tmpdir}/node`);
+  writeFileSync(`${tmpdir}/agy`, String.raw`#!/usr/bin/env node
+import { appendFileSync, existsSync } from "node:fs";
+import { dirname } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+if ("MCP_AGENTS_WORKER_SOCKET" in process.env) process.exit(71);
+if (process.argv[2] === "--version") { console.log("1.6.3"); process.exit(0); }
+const prompt = process.argv.at(-1);
+const dir = dirname(process.argv[1]);
+appendFileSync(dir + "/calls", JSON.stringify({ prompt, worker: process.ppid, pid: process.pid }) + "\n");
+while (!existsSync(dir + "/" + prompt + ".done")) await sleep(20);
+console.log(prompt + " by " + process.ppid);
+`, { mode: 0o755 });
+}
 if (scenario === "shutdown" || scenario === "disconnect") {
   writeFileSync(`${tmpdir}/agy`, `#!/usr/bin/env node
 import { writeFileSync } from "node:fs";
@@ -1426,9 +1450,13 @@ const port = await new Promise((resolve, reject) => {
   });
 });
 
+// SIGKILL leaves the control socket behind. Only clean up a directory we made.
+const controlDir = `/tmp/mcp-agents-${process.getuid?.()}-${port}`;
+if (scenario === "gemini-kill") mkdirSync(controlDir, { mode: 0o700 });
 const child = spawn(process.execPath, [
   "server.js",
   ...(supervised ? ["--provider", "codex", "--http-supervisor"] : ["--provider", "gemini"]),
+  ...(geminiRollout ? ["--http-supervisor"] : []),
   "--transport", "http",
   "--http-port", String(port),
   "--http-token-file", tokenFile,
@@ -1438,7 +1466,7 @@ const child = spawn(process.execPath, [
   stdio: ["pipe", "pipe", "pipe"],
   env: {
     ...process.env,
-    PATH: `${tmpdir}:${process.env.PATH}`,
+    PATH: geminiRollout ? tmpdir : `${tmpdir}:${process.env.PATH}`,
     ...(supervised ? { XDG_STATE_HOME: `${tmpdir}/state`, CODEX_HOME: `${tmpdir}/home` } : {}),
     MCP_STUB_PROVIDER_PID: `${tmpdir}/provider.pid`,
   },
@@ -1528,6 +1556,127 @@ try {
     if (await rawRequest("/mcp", { Authorization: authorization }) !== 405) {
       throw new Error("unsupported method was not rejected with 405");
     }
+  } else if (geminiRollout) {
+    const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+    const install = (version, broken = false) => {
+      const dir = `${tmpdir}/${version}`;
+      mkdirSync(dir);
+      symlinkSync(`${projectRoot}/node_modules`, `${dir}/node_modules`, "dir");
+      writeFileSync(`${dir}/package.json`, JSON.stringify({ ...pkg, version }));
+      copyFileSync("http-supervisor.js", `${dir}/http-supervisor.js`);
+      copyFileSync("server.js", `${dir}/server.js`);
+      if (broken) appendFileSync(`${dir}/server.js`, "\nif (process.send) process.exit(77);\n");
+      return dir;
+    };
+    const control = (dir, fails = false) => {
+      const command = dir ? "http-rollout" : "http-rollout-status";
+      const result = spawnSync(process.execPath, [
+        `${dir ?? projectRoot}/server.js`, command, "--http-port", String(port),
+      ], { encoding: "utf8", timeout: 5000 });
+      if (fails) {
+        assert.equal(result.status, 1, result.stdout);
+        assert.match(result.stderr, /readiness/i);
+        return;
+      }
+      assert.equal(result.status, 0, result.stderr);
+      return JSON.parse(result.stdout);
+    };
+    const waitFor = async (condition, label) => {
+      const deadline = Date.now() + 4000;
+      while (!condition()) {
+        if (Date.now() >= deadline) assert.fail(`${label}: ${stderr}`);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+    };
+    const gone = (pid) => waitFor(() => {
+      try { process.kill(pid, 0); return false; } catch (error) { return error.code === "ESRCH"; }
+    }, `process ${pid} survived`);
+    const calls = () => existsSync(`${tmpdir}/calls`)
+      ? readFileSync(`${tmpdir}/calls`, "utf8").split("\n").filter(Boolean).map(JSON.parse) : [];
+    const started = async (prompt) => {
+      await waitFor(() => calls().some((call) => call.prompt === prompt), `no call for ${prompt}`);
+      const { pid, worker } = calls().find((call) => call.prompt === prompt);
+      appendFileSync(process.env.MCP_AGENTS_TEST_CHILD_REGISTRY, `${worker}\n${pid}\n`);
+      return { pid, worker };
+    };
+    const start = async (prompt, version) => {
+      const client = new Client({ name: "gemini-rollout", version: "1" }, { versionNegotiation: { mode: "legacy" } });
+      await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`), {
+        requestInit: { headers: { Authorization: authorization } },
+      }));
+      assert.equal(client.getServerVersion().version, version);
+      assert.ok((await client.listTools()).tools.some(({ name }) => name === "gemini"));
+      const answer = client.callTool({ name: "gemini", arguments: { prompt } }).catch((error) => error);
+      const { pid, worker } = await started(prompt);
+      const finish = async () => {
+        writeFileSync(`${tmpdir}/${prompt}.done`, "");
+        const result = await answer;
+        assert.equal(result.content?.[0]?.text, `${prompt} by ${worker}`, JSON.stringify(result));
+        await client.close();
+        await gone(pid);
+      };
+      return { worker, pid, client, finish };
+    };
+
+    assert.equal(await rawRequest("/mcp"), 401);
+    assert.equal(await rawRequest("/mcp", { Authorization: authorization }), 405);
+    const first = await start("first", pkg.version);
+    // Drop the socket itself, without sending an MCP cancellation.
+    const request = httpRequest({
+      host: "127.0.0.1", port, path: "/mcp", method: "POST", agent: false,
+      headers: { Authorization: authorization, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+    });
+    request.on("error", () => {});
+    request.end(JSON.stringify({
+      jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "gemini", arguments: { prompt: "cancel" } },
+    }));
+    const cancel = await started("cancel");
+    assert.equal(first.worker, cancel.worker);
+    const switched = control(install("99.1.0"));
+    assert.deepEqual(switched, { version: "99.1.0", draining: [{ version: pkg.version, requests: 2 }] });
+    assert.deepEqual(control(), switched);
+    const second = await start("second", "99.1.0");
+    assert.notEqual(first.worker, second.worker);
+    request.destroy();
+    await gone(cancel.pid);
+    assert.deepEqual(control().draining, [{ version: pkg.version, requests: 1 }]);
+
+    if (scenario === "gemini-kill") {
+      // Kill only the parent, with both a draining and a current worker.
+      child.kill("SIGKILL");
+      await Promise.all([child.pid, first.worker, second.worker, first.pid, second.pid].map(gone));
+      await Promise.all([first.client.close(), second.client.close()]);
+      rmSync(controlDir, { recursive: true, force: true });
+    } else {
+      const latest = control(install("99.2.0"));
+      assert.deepEqual(latest, { version: "99.2.0", draining: [
+        { version: pkg.version, requests: 1 }, { version: "99.1.0", requests: 1 },
+      ] });
+      const third = await start("third", "99.2.0");
+      assert.notEqual(third.worker, second.worker);
+      await third.finish();
+      await second.finish();
+      await gone(second.worker);
+      assert.deepEqual(control().draining, [{ version: pkg.version, requests: 1 }]);
+      await first.finish();
+      await gone(first.worker);
+      const idle = { version: "99.2.0", draining: [] };
+      assert.deepEqual(control(), idle);
+      control(install("99.3.0", true), true);
+      assert.deepEqual(control(), idle);
+      renameSync(`${tmpdir}/agy`, `${tmpdir}/hidden`);
+      control(install("99.4.0"), true);
+      renameSync(`${tmpdir}/hidden`, `${tmpdir}/agy`);
+      assert.deepEqual(control(), idle);
+      const last = await start("last", "99.2.0");
+      assert.equal(last.worker, third.worker);
+      child.kill("SIGTERM");
+      await Promise.all([child.pid, last.worker, last.pid].map(gone));
+      await last.client.close();
+    }
+    const prompts = calls().map(({ prompt }) => prompt);
+    assert.deepEqual(prompts, scenario === "gemini-kill"
+      ? ["first", "cancel", "second"] : ["first", "cancel", "second", "third", "last"]);
   } else if (scenario === "shutdown") {
     const client = new Client(
       { name: "mcp-agents-http-shutdown-test", version: "0.0.0" },
@@ -2178,9 +2327,9 @@ test_cli_error "--transport rejects unknown values"        "--transport pipe"   
 test_cli_error "--http-port without value"                 "--http-port"                "requires a value"
 test_cli_error "--http-port rejects zero"                  "--http-port 0"              "integer from 1 to 65535"
 test_cli_error "--http-port rejects values above 65535"    "--http-port 65536"          "integer from 1 to 65535"
-test_cli_error "HTTP supervisor refuses stdio" "--http-supervisor" "requires --provider codex --transport http"
+test_cli_error "HTTP supervisor refuses stdio" "--http-supervisor" "requires --provider codex or gemini with --transport http"
 test_cli_error "HTTP supervisor refuses other providers" \
-  "--provider claude --transport http --http-supervisor" "requires --provider codex --transport http"
+  "--provider claude --transport http --http-supervisor" "requires --provider codex or gemini with --transport http"
 test_cli_error "Rollout control refuses server options" \
   "http-rollout --provider codex" "accepts only --http-port"
 test_cli_error "Rollout status refuses invalid ports" \
@@ -10862,6 +11011,10 @@ test_codex_http_case "Codex HTTP retains runtimes while foreground requests are 
 test_codex_http_case "Codex HTTP shutdown drains an active request and child" \
   "shutdown-active"
 if [ "$(node -p 'process.platform')" != "win32" ]; then
+  test_http_daemon_case "Gemini HTTP rolls active calls across packages without replay and rejects unready workers" \
+    "gemini-rollout"
+  test_http_daemon_case "Gemini HTTP workers and calls stop when their supervisor is killed" \
+    "gemini-kill"
   test_http_daemon_case "Supervised HTTP rejects oversized declared and chunked bodies" \
     "supervised-body"
   test_codex_http_case "Codex HTTP rolls live projects across package upgrades without replay" \

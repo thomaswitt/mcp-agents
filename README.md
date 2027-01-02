@@ -11,10 +11,10 @@
 **We support only the latest releases of Codex CLI and Google Chrome.**
 Keep Codex CLI up to date on the bridge host and Chrome on the browser host.
 
-> **Running a shared Codex HTTP daemon?** Enable
-> [rolling upgrades](#rolling-upgrades-for-the-codex-http-daemon) once with
+> **Running a shared Codex or Gemini HTTP daemon?** Enable
+> [rolling upgrades](#rolling-upgrades-for-codex-and-gemini) once with
 > `--http-supervisor`. After each package upgrade, run `mcp-agents http-rollout`
-> to switch versions while active checkouts finish their work.
+> with the daemon's port to switch versions while active calls finish.
 
 Install one package, then add one MCP server entry per agent you want to expose.
 Each provider has its own tool surface. A client can start it over stdio or
@@ -29,7 +29,7 @@ every backend.
   - [Codex calls Claude Code](#codex-calls-claude-code)
   - [Codex calls Google Gemini](#codex-calls-google-gemini)
 - [Transport modes](#transport-modes)
-  - [Rolling upgrades for the Codex HTTP daemon](#rolling-upgrades-for-the-codex-http-daemon)
+  - [Rolling upgrades for Codex and Gemini](#rolling-upgrades-for-codex-and-gemini)
 - [Providers](#providers)
 - [Client configuration](#client-configuration)
 - [Provider reference](#provider-reference)
@@ -197,9 +197,10 @@ Every provider first logs `[mcp-agents] starting (mcp_agents=<version>,
 provider=<name>, transport=<stdio|http>, node=<version>)`, and the Codex ready
 line carries `mcp_agents=` and `codex=`. The `claude` and `gemini` providers
 run `claude --version` / `agy --version` once in the background and log
-`[mcp-agents] provider CLI version (<claude|agy>=<x.y.z>)`; the probe never
-delays the transport and reports `unknown` with a reason within four seconds
-(a three-second timeout plus a one-second grace). The `codex` provider also
+`[mcp-agents] provider CLI version (<claude|agy>=<x.y.z>)`. On failure the
+probe reports `unknown` with a reason within four seconds (a three-second
+timeout plus a one-second grace). Only supervised Gemini workers wait for
+this check to pass before accepting traffic. The `codex` provider also
 logs one `[mcp-agents] Codex turn started (tool=…, thread=…, reported_by=…,
 requested_model=…, reported_model=…, model_status=…, requested_effort=…,
 reported_effort=…, effort_status=…)` line for every turn it starts, prefixed
@@ -255,14 +256,18 @@ finished background job has been read with `codex-status` or `codex-result`, or
 has passed its one-hour retention. `--http-runtime-idle-timeout 0` disables
 idle reaping. A rollout can still release an inactive runtime.
 
-#### Rolling upgrades for the Codex HTTP daemon
+<a id="rolling-upgrades-for-the-codex-http-daemon"></a>
 
-On POSIX, add `--http-supervisor` to the service command. Switching an
-existing daemon to this mode requires **one restart**. Finish work and
-collect outstanding results in every checkout before that restart.
+#### Rolling upgrades for Codex and Gemini
+
+On POSIX, add `--http-supervisor` to the service command for each Codex or
+Gemini daemon. An existing daemon needs **one restart** to switch modes.
+Let running calls finish and collect outstanding Codex results
+before that restart.
 
 ```bash
 mcp-agents --provider codex --transport http --http-port 8765 --http-supervisor
+mcp-agents --provider gemini --transport http --http-port 8767 --http-supervisor
 ```
 
 For subsequent upgrades, open a second terminal under the same account.
@@ -280,34 +285,46 @@ Mise can pick up a freshly published release.
 mise cache clear npm:mcp-agents npm-meta && mise up
 ```
 
-After either update succeeds, switch the running daemon and check progress.
+After either update succeeds, switch each daemon and check progress.
+Both commands identify the daemon by port alone.
 
 ```bash
 mcp-agents http-rollout --http-port 8765
 mcp-agents http-rollout-status --http-port 8765
+mcp-agents http-rollout --http-port 8767
+mcp-agents http-rollout-status --http-port 8767
 ```
 
 The supervisor keeps the URL, bearer token and port. The rollout command
-selects the package it runs from. Before switching, the supervisor sends
-an authenticated MCP `initialize` on a scratch project. The worker checks
-`codex --version` in the daemon's environment. Keep Codex CLI up to date
-there. The check does not run a model turn or verify provider login. A
-failed check leaves the default worker unchanged. The control socket is
-private to the local account and separate from the MCP endpoint.
+selects the package it runs from. The new worker must pass an authenticated
+MCP `initialize` and a CLI version check in the daemon's environment
+(`codex --version` on a scratch project or `agy --version` for Gemini).
+These checks do not run a model turn or verify provider login. A failed
+check leaves the default worker unchanged. The control socket is private
+to the local account and separate from the MCP endpoint. Requests are
+never replayed.
 
-Both commands report the default version and how many checkouts remain on
-each draining worker. New checkouts use the default immediately. Connections
+**Gemini** sends every new request to the default worker. Clients need no
+`X-Mcp-Agents-Project-Root` header. Each earlier worker finishes its own
+requests and stops, even across several upgrades. Only the usual call
+timeouts apply. Both commands show the default version and the number of
+open requests on each older worker, for example
+`{"version":"0.62.0","draining":[{"version":"0.61.0","requests":2}]}`.
+Once those requests finish, `draining` is empty.
+
+**Codex** reports the number of checkouts (`projects`) remaining on each
+draining worker. New checkouts use the default immediately. Connections
 to the same canonical project directory, including symlinks, stay together.
 Active requests, native work, pending interactions and unread job outcomes
 keep that checkout on its worker. Read completed results with
 `codex-result` or wait for retention to expire. Once the worker releases
 the runtime, the next request goes to the default version. A draining worker
-stops when it releases its last checkout. Requests are never replayed.
+stops when it releases its last checkout.
 
 Use a stable executable path for services and helpers. The supervisor reuses
 its original Node executable, flags and environment. If `mise up` also
-upgrades Node or Codex, schedule a quiet restart to pick up those changes.
-The same applies to upgrades of the supervisor itself.
+upgrades Node or the provider CLI, schedule a quiet restart to pick up
+those changes. The same applies to upgrades of the supervisor itself.
 
 If a worker crashes, its in-memory jobs are lost. Check `http-rollout-status`
 and run `http-rollout` if there is no default worker. Check any interrupted

@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.61.0] - 2027-01-02
+
+### Added
+
+- Gemini HTTP daemons on POSIX now support `--http-supervisor`. Restart once
+  to enable it. After each upgrade, `http-rollout` sends new requests to the
+  new worker once `agy --version` and MCP initialization succeed. Earlier
+  requests finish on their original workers, even across several upgrades.
+- For Gemini, `http-rollout` and `http-rollout-status` show how many requests
+  remain on each older worker. Clients need no project header.
+
 ## [0.60.0] - 2027-01-02
 
 ### Added

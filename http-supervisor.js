@@ -1,5 +1,5 @@
-// The stable listener owns no Codex state. Each worker owns complete runtimes
-// for its assigned roots, including their jobs, interactions and App Servers.
+// The stable listener assigns whole checkouts to Codex workers and individual
+// requests to Gemini workers. All provider state stays in the workers.
 import { fork } from "node:child_process";
 import {
   lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, rmSync, unlinkSync,
@@ -55,22 +55,24 @@ export async function requestRollout(port, target) {
     socket?.destroy();
   }
   if (reply.error) {
-    const remaining = (reply.draining ?? []).map(({ version, projects }) =>
-      " Worker " + version + " still serves " + projects + " project(s).");
+    const remaining = (reply.draining ?? []).map(({ version, projects, requests }) =>
+      " Worker " + version + " still serves " +
+      (requests === undefined ? projects + " project(s)." : requests + " request(s)."));
     throw new Error(reply.error + remaining.join(""));
   }
   return reply;
 }
 
-// Exercise the same authenticated MCP path as clients on a private scratch
-// project. Discovery must work without starting a model turn.
+// Exercise the same authenticated MCP path as clients, with a scratch project
+// only for Codex. Discovery must work without starting a model turn.
 function probe(worker, port, token) {
   return new Promise((resolve, reject) => {
     const req = request({
       socketPath: worker.socketPath, method: "POST", path: "/mcp", agent: false,
       headers: {
         host: "127.0.0.1:" + port, authorization: "Bearer " + token,
-        [ROOT]: join(worker.dir, "probe"), "content-type": "application/json",
+        ...(worker.probeRoot ? { [ROOT]: worker.probeRoot } : {}),
+        "content-type": "application/json",
         accept: "application/json, text/event-stream",
       },
     }, (res) => {
@@ -134,8 +136,9 @@ function proxy(req, res, worker) {
   req.pipe(upstream);
 }
 
-export async function runSupervisor({ port, script, version, token, listen, log, onFatal }) {
+export async function runSupervisor({ provider, port, script, version, token, listen, log, onFatal }) {
   process.umask(0o077);
+  const gemini = provider === "gemini";
   const control = controlPath(port, true);
   const routes = new Map();
   const workers = new Set();
@@ -179,12 +182,28 @@ export async function runSupervisor({ port, script, version, token, listen, log,
       });
     }
     for (const worker of workers) {
-      if (worker.draining && !busy.has(worker)) stopWorker(worker);
+      if (worker.draining && !worker.requests && !busy.has(worker)) stopWorker(worker);
     }
   }
 
   function forward(req, res) {
     if (res.destroyed) return;
+    const send = (worker) => {
+      try { proxy(req, res, worker); } catch {
+        fail(res, 502, "Cannot forward HTTP request");
+      }
+    };
+    if (gemini) {
+      const worker = active;
+      if (stopping || !worker) return fail(res, 503, "HTTP worker unavailable");
+      // One request can run several agy processes in succession.
+      worker.requests++;
+      res.once("close", () => {
+        worker.requests--;
+        if (worker.draining && !worker.requests) stopWorker(worker);
+      });
+      return send(worker);
+    }
     const root = req.headers[ROOT];
     // An ASCII symlink can resolve to a path HTTP headers cannot represent.
     try { validateHeaderValue(ROOT, root); } catch {
@@ -205,9 +224,7 @@ export async function runSupervisor({ port, script, version, token, listen, log,
     }
     route.inFlight++;
     res.once("close", () => { route.inFlight--; });
-    try { proxy(req, res, route.worker); } catch {
-      fail(res, 502, "Cannot forward HTTP request");
-    }
+    send(route.worker);
   }
 
   async function stage(target) {
@@ -219,9 +236,10 @@ export async function runSupervisor({ port, script, version, token, listen, log,
 
     const dir = mkdtempSync(join(dirname(control), "w-"));
     const socketPath = join(dir, "worker.sock");
+    const probeRoot = gemini ? undefined : join(dir, "probe");
     let child;
     try {
-      mkdirSync(join(dir, "probe"));
+      if (probeRoot) mkdirSync(probeRoot);
       child = fork(script, process.argv.slice(2), {
         execArgv: [], stdio: ["ignore", "ignore", "inherit", "ipc"],
         env: { ...process.env, MCP_AGENTS_WORKER_SOCKET: socketPath },
@@ -230,7 +248,7 @@ export async function runSupervisor({ port, script, version, token, listen, log,
       rmSync(dir, { recursive: true, force: true });
       throw error;
     }
-    const worker = { child, script, version, dir, socketPath };
+    const worker = { child, script, version, probeRoot, socketPath, requests: 0 };
     workers.add(worker);
     let timer;
     try {
@@ -278,7 +296,10 @@ export async function runSupervisor({ port, script, version, token, listen, log,
     }
     return {
       ...(active ? { version: active.version } : { error: "No ready worker. Run http-rollout to start one." }),
-      draining: [...counts].map(([worker, projects]) => ({ version: worker.version, projects })),
+      draining: gemini
+        ? [...workers].filter((worker) => worker.draining && worker.requests)
+          .map(({ version, requests }) => ({ version, requests }))
+        : [...counts].map(([worker, projects]) => ({ version: worker.version, projects })),
     };
   }
 
@@ -328,8 +349,8 @@ export async function runSupervisor({ port, script, version, token, listen, log,
       admin.once("error", reject);
       admin.listen(control, resolve);
     });
-    sweep = setInterval(drain, 400);
-    log("[mcp-agents] HTTP MCP listening on http://127.0.0.1:" + port + "/mcp (provider=codex, supervisor)");
+    if (!gemini) sweep = setInterval(drain, 400);
+    log("[mcp-agents] HTTP MCP listening on http://127.0.0.1:" + port + "/mcp (provider=" + provider + ", supervisor)");
   } catch (error) {
     await shutdown("startup failed", 1);
     if (process.exitCode) throw error;
