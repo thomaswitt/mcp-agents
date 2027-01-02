@@ -419,7 +419,8 @@ process.stdin.setEncoding("utf8").on("data", (chunk) => { input += chunk; }).on(
       await write(`${text.replaceAll("$CWD", process.cwd())}\n`);
     }
   }
-  process.stderr.write(run.stderr ?? "");
+  process.stderr.write((run.stderr ?? "") + "x".repeat(run.flood ?? 0));
+  if (run.signal) process.kill(process.pid, run.signal);
   if (run.hold) setInterval(() => {}, 1000);
   else process.exitCode = run.code ?? 0;
 });
@@ -870,6 +871,73 @@ const cases = {
     got = await fails("gemini_unavailable", { code: 7, stderr: words, lines: [init()] }, { session: id });
     assert.match(got.text, /agy failed: exit code 7$/u);
     await fails("gemini_tool_activity", { hold: true, lines: [init(), step(words)] }, { session: id });
+
+    // A failed attempt of the model is an error step, mostly without a text. agy
+    // repeats it itself, so only the end of the run counts.
+    const attempt = (state, more = {}) => ({
+      event: "step_update",
+      step_update: { conversation_id: id, step_index: 1, state, step_type: "agent_response", ...more },
+    });
+    const failedAttempt = (error) => [attempt("ERROR"), {
+      event: "step_update",
+      step_update: { conversation_id: id, step_index: 2, state: "DONE", step_type: "error_message", ...(error ? { error } : {}) },
+    }];
+    const limit = `${words}: response exceeded the output token limit`;
+    for (const error of [undefined, limit]) {
+      got = await call([{
+        lines: [init(), step("user_input"), ...failedAttempt(error), ...failedAttempt(error), attempt("DONE"), step("finish"), result()],
+      }], structured);
+      assert.deepEqual(got.data.output, { word: "OK" }, got.text);
+      assert.equal(got.log.filter((entry) => !entry.login).length, 1);
+    }
+    const spent = [init(), ...failedAttempt(), ...failedAttempt()];
+    const agyError = (text) => ({ code: 3, stderr: `note\nAGY_ERROR: ${JSON.stringify({ short_error: text })}\n` });
+    for (const run of [
+      { lines: spent, ...agyError(limit) },
+      { lines: [init()], ...agyError("its combined reasoning and output exceeded the output token limit") },
+      { lines: [init(), ...failedAttempt(limit)], code: 3 },
+      { lines: [...spent, result({ status: "ERROR", error: limit })] },
+    ]) {
+      got = await fails("gemini_output_limit", run, { session: id });
+      assert.match(got.text, /exceeded the model's output token limit/u);
+    }
+    for (const run of [
+      { lines: spent },
+      { lines: spent, code: 3 },
+      { lines: spent, ...agyError(words) },
+      { lines: spent, ...agyError(`${words}: invalid input "what is an output token limit?"`) },
+      { lines: spent, code: 3, stderr: `${limit}\nAGY_ERROR: ${limit}\nAGY_ERROR: ${words}\n` },
+      { lines: [...spent, result({ status: "ERROR", error: words, response: limit })] },
+      { lines: [...spent, result({ structured_output: undefined })] },
+      { lines: [init(), attempt("ERROR", { text_delta: limit })] },
+    ]) await fails("gemini_generation_failed", run, { session: id });
+    // A cause the run got over, a time limit or a run the bridge stopped is not
+    // the model's failure.
+    await fails("gemini_unavailable", { lines: [init(), ...failedAttempt(limit), attempt("DONE")], code: 7 }, { session: id });
+    for (const run of [
+      { lines: [init(), ...failedAttempt(limit), timedOut] },
+      { lines: spent, code: 3, stderr: 'AGY_ERROR: {"status":"DEADLINE_EXCEEDED"}\n' },
+    ]) {
+      got = await fails("gemini_unavailable", run, { session: id });
+      assert.match(got.text, /timed out/u);
+    }
+    const held = { hold: true, lines: [init(), ...failedAttempt(limit)] };
+    got = await fails("gemini_unavailable", held, { args: { timeout_ms: 1500 }, session: id });
+    assert.match(got.text, /timed out after 1500ms/u);
+    await fails("gemini_unavailable", { ...held, lines: [...held.lines, result({ status: "ERROR", error: limit })] },
+      { args: { timeout_ms: 1500 }, session: id });
+    got = await fails("gemini_unavailable", { lines: held.lines, signal: "SIGKILL" }, { session: id });
+    assert.match(got.text, /killed by SIGKILL/u);
+    await fails("gemini_unavailable", { ...held, flood: 11 * 1024 * 1024 }, { session: id });
+    for (const type of ["tool", "run_command", "new_step"]) {
+      got = await fails("gemini_tool_activity", { hold: true, lines: [init(), ...failedAttempt(limit), step(type)] }, { session: id });
+      assert.match(got.text, new RegExp(`a ${type} step`, "u"));
+    }
+    for (const run of [
+      extra(step("error_message", "conversation-2")),
+      { lines: [init(), ...failedAttempt(), { raw: "not json" }] },
+    ]) await fails("gemini_invalid_output", run, { session: id });
+
     for (const args of [structured, { account }]) {
       got = await call([{ lines: good }], { ...args, timeout_ms: 0 });
       assert.equal(got.data.code, "gemini_unavailable");

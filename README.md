@@ -1642,6 +1642,8 @@ answer. The result has three parts:
 | `gemini_account_mismatch` | `agy` is signed in with another account; nothing was sent |
 | `gemini_settings_mismatch` | The CLI reported another model, working directory or permission mode than `strict` |
 | `gemini_tool_activity` | The run did something other than answer |
+| `gemini_output_limit` | The answer exceeded the model's output token limit, and the retries of `agy` did not help. Ask for less in one answer |
+| `gemini_generation_failed` | The model failed to generate an answer, and `agy` did not name the output limit as the cause |
 | `gemini_invalid_output` | The event stream was incomplete, out of order or not strict JSON, or had no structured output |
 | `gemini_unavailable` | The CLI is missing, not signed in, timed out or ended with an error. The CLI's own message can name the account, so the bridge leaves it out; run `agy` directly to see it |
 

@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.59.1] - 2027-01-02
+
+### Fixed
+
+- A `gemini` call with `output_schema` was stopped and returned
+  `gemini_tool_activity` when one attempt of the model failed, for example at
+  the output token limit. `agy` now gets to use its own retries, and a later
+  valid answer is returned.
+- If the retries fail as well, the call returns `gemini_output_limit` when `agy`
+  names that cause and `gemini_generation_failed` otherwise.
+
 ## [0.59.0] - 2027-01-01
 
 ### Changed

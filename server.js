@@ -424,7 +424,11 @@ const GEMINI_ANSWER_STEPS = new Set([
   "agent_response",
   "checkpoint",
   "finish",
+  // One attempt of the model failed. agy tries again by itself.
+  "error_message",
 ]);
+// agy words this cause in more than one way, always with these words.
+const GEMINI_OUTPUT_LIMIT_PATTERN = /exceeded the output token limit/iu;
 const SIGNAL_CODES = { SIGHUP: 1, SIGINT: 2, SIGKILL: 9, SIGTERM: 15 };
 const SHUTDOWN_TIMEOUT_MS = 3_000;
 let fatalShutdown;
@@ -867,6 +871,10 @@ function createGeminiStream({ model, cwd, account }) {
     failed: undefined,
     invalid: undefined,
     finished: false,
+    timedOut: false,
+    // Both describe the model's latest attempt, so a retry that works clears them.
+    attemptFailed: false,
+    outputLimit: false,
     /** @returns {Error | undefined} A fault that must end the run now. */
     read(line) {
       let event;
@@ -916,11 +924,17 @@ function createGeminiStream({ model, cwd, account }) {
           `Gemini reported a ${identifier(body.step_type)} step in a run that may only answer. The run was stopped.`,
         );
       }
+      if (["agent_response", "error_message"].includes(body.step_type)) {
+        const diagnostic = body.step_type === "error_message";
+        stream.attemptFailed = diagnostic || body.state === "ERROR";
+        // The model's own text can contain the words too.
+        stream.outputLimit = diagnostic && GEMINI_OUTPUT_LIMIT_PATTERN.test(line);
+      }
       if (name === "result" && (body.finished_reason === "print_timeout" ||
           (stringOrNull(body.status) && body.status !== "SUCCESS"))) {
-        stream.failed ??= body.finished_reason === "print_timeout"
-          ? "timed out"
-          : `ended with status ${identifier(body.status)}`;
+        stream.timedOut = body.finished_reason === "print_timeout";
+        stream.failed ??= stream.timedOut ? "timed out" : `ended with status ${identifier(body.status)}`;
+        stream.outputLimit ||= GEMINI_OUTPUT_LIMIT_PATTERN.test(JSON.stringify(body.error));
       }
       if (!stream.settings) invalid("the first event is not init");
       else if (stream.finished) invalid("an event followed the result");
@@ -932,7 +946,6 @@ function createGeminiStream({ model, cwd, account }) {
       stream.finished = true;
       stream.output = body.structured_output;
       if (body.status !== "SUCCESS") invalid("the result has no status");
-      if (stream.output === undefined) invalid("the result has no structured output");
       return undefined;
     },
   };
@@ -948,6 +961,20 @@ async function runGeminiStructured({ prompt, model, schema, account, cwd, timeou
   const stream = createGeminiStream({ model, cwd, account });
   const unavailable = (why) => toolFailure("gemini_unavailable", `Gemini: ${why}`);
   const late = `timed out after ${timeoutMs}ms`;
+  // The CLI's words only choose the code. Its last AGY_ERROR line has the cause.
+  const failure = (why, stderr) => {
+    const cause = stderr.match(/^AGY_ERROR:.*$/gmu)?.at(-1) ?? "";
+    if (stream.timedOut || cause.includes("DEADLINE_EXCEEDED")) return unavailable("the run timed out");
+    if (stream.outputLimit || GEMINI_OUTPUT_LIMIT_PATTERN.test(cause)) {
+      return toolFailure(
+        "gemini_output_limit",
+        "Gemini: the answer exceeded the model's output token limit. Ask for less in one answer.",
+      );
+    }
+    return stream.attemptFailed
+      ? toolFailure("gemini_generation_failed", "Gemini: the model failed to generate an answer.")
+      : unavailable(why);
+  };
   try {
     let run;
     try {
@@ -969,16 +996,19 @@ async function runGeminiStructured({ prompt, model, schema, account, cwd, timeou
       if (run.timedOut) throw unavailable(late);
     } catch (err) {
       if (err.toolCode) throw err;
-      throw unavailable(
-        stream.failed ? `the run ${stream.failed}`
-          : err.cliFailure?.timedOut ? late
-          // The lines after the first are the CLI's stderr.
-          : err.message.split("\n")[0],
-      );
+      // The lines after the first are the CLI's stderr.
+      const [reason, ...stderr] = err.message.split("\n");
+      const { code, timedOut } = err.cliFailure ?? {};
+      const why = stream.failed ? `the run ${stream.failed}` : timedOut ? late : reason;
+      // Only a run that ended by itself tells how the model fared.
+      throw timedOut || code == null ? unavailable(why) : failure(why, stderr.join("\n"));
     }
-    if (stream.failed) throw unavailable(`the run ${stream.failed}`);
-    if (/^AGY_ERROR:/mu.test(run.stderr)) throw unavailable("agy reported an error");
-    if (!stream.finished) stream.invalid ??= "the run ended without a result";
+    if (stream.failed) throw failure(`the run ${stream.failed}`, run.stderr);
+    if (/^AGY_ERROR:/mu.test(run.stderr)) throw failure("agy reported an error", run.stderr);
+    if (stream.output === undefined && !stream.invalid) {
+      if (stream.attemptFailed) throw failure("", run.stderr);
+      stream.invalid = `the ${stream.finished ? "result has no structured output" : "run ended without a result"}`;
+    }
     if (stream.invalid) {
       throw toolFailure("gemini_invalid_output", `Gemini returned invalid output: ${stream.invalid}.`);
     }
