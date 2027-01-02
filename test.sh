@@ -24,8 +24,19 @@ unset MCP_AGENTS_CODEX_MCP_SERVERS
 unset MCP_AGENTS_CODEX_PLUGINS
 unset MCP_AGENTS_CLAUDE_ALLOW_MODELS MCP_AGENTS_CLAUDE_DENY_MODELS
 
-green() { printf '\033[32m%s\033[0m\n' "$*"; }
-red()   { printf '\033[31m%s\033[0m\n' "$*"; }
+# A PID can be reused during the suite. Forget exited children after each
+# case and only report survivors. Leave signals to the drivers that own them.
+prune_test_child_registry() {
+  [ -s "$TEST_CHILD_REGISTRY" ] || return 0
+  local pid live=""
+  while IFS= read -r pid; do
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then live+="$pid"$'\n'; fi
+  done < "$TEST_CHILD_REGISTRY"
+  printf '%s' "$live" > "$TEST_CHILD_REGISTRY"
+}
+
+green() { prune_test_child_registry; printf '\033[32m%s\033[0m\n' "$*"; }
+red()   { prune_test_child_registry; printf '\033[31m%s\033[0m\n' "$*"; }
 
 terminate_test_child() {
   local pid="${1:-}"
@@ -39,15 +50,9 @@ terminate_test_child() {
   kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
 }
 
-cleanup_registered_test_children() {
-  [ -f "$TEST_CHILD_REGISTRY" ] || return 0
-  while IFS= read -r pid; do terminate_test_child "$pid"; done < "$TEST_CHILD_REGISTRY"
-}
-
 on_test_exit() {
   local status=$?
   trap - EXIT
-  cleanup_registered_test_children
   rm -f "$TEST_CHILD_REGISTRY"
   exit "$status"
 }
@@ -1429,7 +1434,7 @@ const child = spawn(process.execPath, [
   "--http-token-file", tokenFile,
 ], {
   cwd: process.cwd(),
-  detached: true,
+  // Keep the daemon in timeout's process group if the driver gets stuck.
   stdio: ["pipe", "pipe", "pipe"],
   env: {
     ...process.env,
@@ -1462,12 +1467,12 @@ const ready = new Promise((resolve, reject) => {
 const stop = async () => {
   if (child.exitCode !== null || child.signalCode !== null) return;
   try { child.stdin.end(); } catch {}
-  try { process.kill(-child.pid, "SIGTERM"); } catch {}
+  child.kill("SIGTERM");
   await Promise.race([
     new Promise((resolve) => child.once("exit", resolve)),
     new Promise((resolve) => setTimeout(resolve, 2_000)),
   ]);
-  try { process.kill(-child.pid, "SIGKILL"); } catch {}
+  child.kill("SIGKILL");
 };
 
 const rawRequest = (path, headers = {}) => new Promise((resolve, reject) => {
@@ -1559,7 +1564,7 @@ try {
     }
     const providerPid = Number(readFileSync(`${tmpdir}/provider.pid`, "utf8"));
     const stoppedAt = Date.now();
-    try { process.kill(-child.pid, "SIGTERM"); } catch {}
+    child.kill("SIGTERM");
     const closeInfo = await Promise.race([
       new Promise((resolve) => child.once("exit", (code, signal) =>
         resolve({ code, signal })
@@ -2678,9 +2683,11 @@ EOF
     FAIL=$((FAIL + 1))
   elif [ -s "$pid_file" ] && kill -0 "$(cat "$pid_file")" 2>/dev/null; then
     red "FAIL: $label (version probe still running: $(cat "$pid_file"))"
+    terminate_test_child "$(cat "$pid_file")"
     FAIL=$((FAIL + 1))
   elif [ -s "$helper_pid_file" ] && kill -0 "$(cat "$helper_pid_file")" 2>/dev/null; then
     red "FAIL: $label (version probe helper outlived the probe: $(cat "$helper_pid_file"))"
+    terminate_test_child "$(cat "$helper_pid_file")"
     FAIL=$((FAIL + 1))
   else
     green "PASS: $label"
@@ -2688,8 +2695,6 @@ EOF
   fi
 
   terminate_test_child "$(cat "$holder_pid_file" 2>/dev/null || true)"
-  terminate_test_child "$(cat "$helper_pid_file" 2>/dev/null || true)"
-  terminate_test_child "$(cat "$pid_file" 2>/dev/null || true)"
   rm -rf "$tmpdir"
 }
 
@@ -3164,7 +3169,8 @@ const finishReview = () => {
     return;
   }
 
-  later(5, () => emitSplit({
+  // Schedule both halves before the malformed line, even if the event loop stalls.
+  emitSplit({
     type: "system",
     subtype: "init",
     session_id: `stub-${process.pid}`,
@@ -3172,7 +3178,7 @@ const finishReview = () => {
     model: argv[argv.indexOf("--model") + 1],
     permissionMode: "plan",
     tools: argv[argv.indexOf("--tools") + 1].split(","),
-  }));
+  });
   later(20, () => process.stdout.write("this is not json\n"));
   later(25, () => emit({
     type: "future_event",
@@ -4052,7 +4058,7 @@ process.stdin.on("data", (chunk) => {
   }
 });
 process.stdin.on("end", () => process.exit(0));
-setInterval(() => {}, 1 << 30);
+setInterval(() => { if (!fs.existsSync("$capture")) process.exit(0); }, 1000);
 EOF
   cat >"$fixture/.codex/config.toml" <<EOF
 [mcp_servers.sentinel]
@@ -4125,10 +4131,6 @@ EOF
     echo "  Response: ${RESPONSE:0:4000}"
     FAIL=$((FAIL + 1))
   fi
-  for started in "$capture"/started-*; do
-    [ -e "$started" ] || continue
-    kill "${started##*-}" 2>/dev/null || true
-  done
   rm -rf "$fixture" "$capture" "$state_dir"
 }
 
@@ -7820,7 +7822,7 @@ const child = spawn(process.execPath, [
     ? ["--forward-headers", "X-Example-*,x-trace-id"] : []),
 ], {
   cwd: serverDir,
-  detached: true,
+  // Keep the daemon in timeout's process group if the driver gets stuck.
   stdio: ["pipe", "pipe", "pipe"],
   env: {
     ...env,
@@ -7963,12 +7965,12 @@ const assertToolText = (result, expected) => {
 
 const stop = async () => {
   if (child.exitCode !== null || child.signalCode !== null) return;
-  try { process.kill(-child.pid, "SIGTERM"); } catch {}
+  child.kill("SIGTERM");
   await Promise.race([
     new Promise((resolve) => child.once("exit", resolve)),
     new Promise((resolve) => setTimeout(resolve, 2_000)),
   ]);
-  try { process.kill(-child.pid, "SIGKILL"); } catch {}
+  child.kill("SIGKILL");
 };
 
 const control = (command, dir = serverDir, expectedError) => {
@@ -8702,7 +8704,7 @@ try {
       }
     } else {
       const stoppedAt = Date.now();
-      try { process.kill(-child.pid, "SIGTERM"); } catch {}
+      child.kill("SIGTERM");
       const closeInfo = await Promise.race([
         new Promise((resolve) => child.once("exit", (code, signal) =>
           resolve({ code, signal })
@@ -9451,6 +9453,9 @@ const server = http.createServer((request, response) => {
 const stop = () => server.close(() => process.exit(0));
 process.on("SIGTERM", stop);
 process.on("SIGINT", stop);
+setInterval(() => {
+  if (!fs.existsSync(captureDir) || fs.existsSync(`${captureDir}/stop-${process.pid}`)) process.exit(0);
+}, 20).unref();
 server.listen(Number(port), "127.0.0.1", () => {
   fs.writeFileSync(readyFile, String(process.pid));
 });
@@ -9486,12 +9491,11 @@ const stopIdentity = () => {
   let state;
   try { state = JSON.parse(fs.readFileSync(identityStateFile, "utf8")); } catch {}
   if (state?.pid) {
-    try { process.kill(state.pid, "SIGTERM"); } catch {}
+    fs.writeFileSync(`${captureDir}/stop-${state.pid}`, "");
     for (let attempt = 0; attempt < 200; attempt += 1) {
       try { process.kill(state.pid, 0); } catch { break; }
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
     }
-    try { process.kill(state.pid, 0); process.kill(state.pid, "SIGKILL"); } catch {}
   }
   try { fs.unlinkSync(identityStateFile); } catch {}
 };
@@ -9911,7 +9915,7 @@ try {
     const identityState = JSON.parse(
       readFileSync(`${captureDir}/identity-current.json`, "utf8"),
     );
-    try { process.kill(identityState.pid, "SIGTERM"); } catch {}
+    writeFileSync(`${captureDir}/stop-${identityState.pid}`, "");
     await waitFor(() => {
       try { process.kill(identityState.pid, 0); return false; } catch { return true; }
     }, "remote identity stub did not stop");
@@ -9929,7 +9933,7 @@ try {
     const identityState = JSON.parse(
       readFileSync(`${captureDir}/identity-current.json`, "utf8"),
     );
-    try { process.kill(identityState.pid, "SIGTERM"); } catch {}
+    writeFileSync(`${captureDir}/stop-${identityState.pid}`, "");
     await waitFor(() => {
       try { process.kill(identityState.pid, 0); return false; } catch { return true; }
     }, "remote identity stub did not stop");
@@ -10212,23 +10216,19 @@ test_browser_npx_resolution() {
 }
 
 test_no_registered_child_leaks() {
-  local label="$1" survivors="" pid
+  local label="$1"
   echo "--- $label ---"
   for _ in $(seq 1 30); do
-    survivors=""
-    while IFS= read -r pid; do
-      if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then survivors="$survivors $pid"; fi
-    done < "$TEST_CHILD_REGISTRY"
-    [ -z "$survivors" ] && break
+    prune_test_child_registry
+    [ -s "$TEST_CHILD_REGISTRY" ] || break
     sleep 0.1
   done
-  if [ -z "$survivors" ]; then
+  if [ ! -s "$TEST_CHILD_REGISTRY" ]; then
     green "PASS: $label"
     PASS=$((PASS + 1))
   else
-    red "FAIL: $label (survivors:$survivors)"
+    red "FAIL: $label (survivors: $(paste -sd ' ' "$TEST_CHILD_REGISTRY"))"
     FAIL=$((FAIL + 1))
-    cleanup_registered_test_children
   fi
 }
 
